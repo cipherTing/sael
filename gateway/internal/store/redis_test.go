@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -531,5 +532,161 @@ func TestRecentRPMUsesRollingMinuteFiltersAndIdempotentPublishing(t *testing.T) 
 	}
 	if n, err := s.recentRPM(ctx, now.Add(time.Minute), "", ""); err != nil || n != 0 {
 		t.Fatal("old traffic remained in current RPM")
+	}
+}
+
+func TestParseSessionBlockLengthKeyAndNormalization(t *testing.T) {
+	cases := []struct {
+		key       string
+		wantScope string
+		wantLen   int
+		wantOK    bool
+	}{
+		{key: "len:scope:abc:270", wantScope: "scope:abc", wantLen: 270, wantOK: true},
+		{key: "len:scope:deadbeef:3", wantScope: "scope:deadbeef", wantLen: 3, wantOK: true},
+		{key: "scope:abc", wantOK: false},
+		{key: "len:", wantOK: false},
+		{key: "len::10", wantOK: false},
+		{key: "len:scope:abc", wantOK: false},
+		{key: "len:scope:abc:0", wantOK: false},
+		{key: "len:scope:abc:-5", wantOK: false},
+		{key: "len:scope:abc:xyz", wantOK: false},
+	}
+	for _, tc := range cases {
+		scope, n, ok := parseSessionBlockLengthKey(tc.key)
+		if ok != tc.wantOK || scope != tc.wantScope || n != tc.wantLen {
+			t.Fatalf("parseSessionBlockLengthKey(%q) = (%q, %d, %v), want (%q, %d, %v)",
+				tc.key, scope, n, ok, tc.wantScope, tc.wantLen, tc.wantOK)
+		}
+	}
+
+	if got := sessionBlockLengthKey("scope:abc", 270); got != "len:scope:abc:270" {
+		t.Fatalf("sessionBlockLengthKey = %q, want %q", got, "len:scope:abc:270")
+	}
+	if got := sessionBlockLengthsRedisKey("scope:abc"); got != sessionPrefix+"lengths:scope:abc" {
+		t.Fatalf("sessionBlockLengthsRedisKey = %q, want %q", got, sessionPrefix+"lengths:scope:abc")
+	}
+	if got := normalizeSessionBlockLengths([]int{270, 0, -1, 3, 270}); !slices.Equal(got, []int{3, 270}) {
+		t.Fatalf("normalizeSessionBlockLengths = %v, want [3 270]", got)
+	}
+}
+
+func TestSessionBlockLengthStoreNoOpGuards(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Second)
+
+	for _, tc := range []struct {
+		name  string
+		store gateway.SessionBlockLengthStore
+	}{
+		{name: "PG", store: &PG{}},
+		{name: "RedisStore", store: &RedisStore{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.store.PutSessionBlockLengths(ctx, "", []int{3}, future); err != nil {
+				t.Fatalf("empty scope put: %v", err)
+			}
+			if err := tc.store.PutSessionBlockLengths(ctx, "scope:abc", []int{0, -1}, future); err != nil {
+				t.Fatalf("non-positive lengths put: %v", err)
+			}
+			if err := tc.store.PutSessionBlockLengths(ctx, "scope:abc", []int{3}, past); err != nil {
+				t.Fatalf("expired put: %v", err)
+			}
+			got, err := tc.store.SessionBlockLengths(ctx, "", now)
+			if err != nil || len(got) != 0 {
+				t.Fatalf("empty scope get = (%v, %v), want (nil, nil)", got, err)
+			}
+		})
+	}
+}
+
+func TestSessionBlockLengthsStoreRoundTripAndExpiry(t *testing.T) {
+	var _ gateway.SessionBlockLengthStore = (*RedisStore)(nil)
+	var _ gateway.SessionBlockLengthStore = (*PG)(nil)
+
+	p, r := redisFixture(t)
+	s := &RedisStore{PG: p, redis: r}
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name  string
+		store gateway.SessionBlockLengthStore
+		scope string
+	}{
+		{name: "PG", store: p, scope: "scope:abc"},
+		{name: "RedisStore", store: s, scope: "scope:abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			if err := tc.store.PutSessionBlockLengths(ctx, tc.scope, []int{270, 3}, now.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := tc.store.SessionBlockLengths(ctx, tc.scope, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, []int{3, 270}) {
+				t.Fatalf("SessionBlockLengths = %v, want [3 270]", got)
+			}
+
+			// Shorter expiry for length 3 must preserve the existing 1-hour expiry.
+			if err := tc.store.PutSessionBlockLengths(ctx, tc.scope, []int{3}, now.Add(5*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			// Already-expired length 5 must be ignored / filtered out.
+			if err := tc.store.PutSessionBlockLengths(ctx, tc.scope, []int{5}, now.Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err = tc.store.SessionBlockLengths(ctx, tc.scope, now.Add(10*time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, []int{3, 270}) {
+				t.Fatalf("after shorter/expired writes at +10m = %v, want [3 270]", got)
+			}
+
+			gotAfterExpiry, err := tc.store.SessionBlockLengths(ctx, tc.scope, now.Add(2*time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gotAfterExpiry) != 0 {
+				t.Fatalf("after expiry = %v, want empty", gotAfterExpiry)
+			}
+		})
+	}
+
+	// Verify migrateSessionBlocks migrates a "len:scope:abc:270" PG row into Redis length index.
+	if err := r.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE gateway_session_blocks"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := p.PutSessionBlockLengths(ctx, "scope:abc", []int{270}, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrateSessionBlocks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.SessionBlockLengths(ctx, "scope:abc", now.Add(30*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []int{270}) {
+		t.Fatalf("migrated SessionBlockLengths = %v, want [270]", got)
+	}
+	gotExpired, err := s.SessionBlockLengths(ctx, "scope:abc", now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotExpired) != 0 {
+		t.Fatalf("migrated SessionBlockLengths after expiry = %v, want empty", gotExpired)
+	}
+	if exists := r.Exists(ctx, sessionPrefix+"len:scope:abc:270").Val(); exists != 0 {
+		t.Fatalf("migrateSessionBlocks wrote plain key for length entry")
 	}
 }
