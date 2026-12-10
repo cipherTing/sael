@@ -473,17 +473,27 @@ func TestTranscriptHashingCaseInsensitiveAndRejectsConflicts(t *testing.T) {
 		`{"instructions":"evil","Instructions":"safe","input":"hello"}`,
 		`{"input":"evil","Input":"hello"}`,
 		`{"conversation":"a","Conversation":"b","input":"hello"}`,
+		`{"input":[{"role":"user","Role":"assistant","content":"hello"}]}`,
+		`{"conversation":{"id":"a","ID":"b"},"input":"hello"}`,
 	} {
 		plan := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", []byte(body), &conflictState, "")
 		if plan.history().exact != "" || len(conflictState.items) != 1 || string(conflictState.instructions) != `"sys"` {
 			t.Fatalf("conflicting WS payload %s mutated state or hashed: plan=%+v state=%+v", body, plan.history(), conflictState)
 		}
+		if httpPlan := sessionPlanForRequest(r, "credential-a", "192.0.2.1", []byte(body), "openai_responses"); httpPlan.history().exact != "" || httpPlan.sessionID != "" {
+			t.Fatalf("conflicting HTTP sessionPlanForRequest(%s) returned %+v, want empty transcript & sessionID", body, httpPlan)
+		}
 		if tp := transcriptBlockPlan("credential-a", "openai_responses", []byte(body)); tp.exact != "" {
 			t.Fatalf("conflicting transcriptBlockPlan(%s) should return empty plan, got %+v", body, tp)
 		}
 	}
-	if got := bodySessionID("openai_responses", []byte(`{"conversation":"a","Conversation":"b","input":"hello"}`)); got != "" {
-		t.Fatalf("conflicting bodySessionID returned %q, want empty", got)
+	for _, body := range []string{
+		`{"conversation":"a","Conversation":"b","input":"hello"}`,
+		`{"conversation":{"id":"a","ID":"b"},"input":"hello"}`,
+	} {
+		if got := bodySessionID("openai_responses", []byte(body)); got != "" {
+			t.Fatalf("conflicting bodySessionID(%s) returned %q, want empty", body, got)
+		}
 	}
 }
 

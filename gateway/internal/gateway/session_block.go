@@ -105,7 +105,7 @@ func sessionPlanForParsedRequest(r *http.Request, credential, clientIP string, p
 	plan.sessionID = session
 	plan.explicit = hashSessionKey(credential, session)
 	plan.transcript.scope = sessionScopeKey(credential, clientIP, r.UserAgent())
-	if parsed != nil && parsed.IsObject() && parsed.ConflictMask(protocol.TranscriptMask) == "" {
+	if parsed != nil && parsed.IsObject() && parsed.ConflictMask(protocol.TranscriptMask) == "" && parsed.NestedConflict() == "" {
 		rawInstr, hasInstr := parsed.Raw(protocol.FieldInstructions)
 		seqField := protocol.FieldMessages
 		if protocolName == "openai_responses" {
@@ -154,7 +154,7 @@ func sessionPlanForParsedWSFrame(r *http.Request, credential, clientIP string, p
 
 	var frameItems []json.RawMessage
 	if hasObject {
-		if parsed.ConflictMask(protocol.WSTranscriptMask) != "" {
+		if parsed.ConflictMask(protocol.WSTranscriptMask) != "" || parsed.NestedConflict() != "" {
 			return sessionBlockPlan{}
 		}
 		if rawInstr, ok := parsed.Raw(protocol.FieldInstructions); ok {
@@ -256,7 +256,7 @@ func decodeTranscriptInput(protocolName string, body []byte) (instructions json.
 	if protocol.ParseJSONInto(body, &parsed) != nil || !parsed.IsObject() {
 		return nil, false, nil, false
 	}
-	if parsed.ConflictMask(protocol.TranscriptMask) != "" {
+	if parsed.ConflictMask(protocol.TranscriptMask) != "" || parsed.NestedConflict() != "" {
 		return nil, false, nil, false
 	}
 	seqField := protocol.FieldMessages
@@ -434,7 +434,7 @@ func bodySessionIDFromParsed(protocolName string, parsed *protocol.ParsedJSON) s
 	if parsed == nil || !parsed.IsObject() {
 		return ""
 	}
-	if parsed.ConflictMask(protocol.SessionIDMask) != "" {
+	if parsed.ConflictMask(protocol.SessionIDMask) != "" || parsed.NestedConflict() != "" {
 		return ""
 	}
 	for _, field := range []protocol.FieldID{protocol.FieldConversationID, protocol.FieldPromptCacheKey} {

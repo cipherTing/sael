@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -921,6 +922,11 @@ func (r *wsRelay) processClientFrames() {
 						forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
 					}
 				} else if isObject && isWSControlEvent(eventType) {
+					if conflict := parsed.ConflictMask(protocol.WSGuardedMask); conflict != "" {
+						forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, fmt.Errorf("conflicting %s field", conflict))
+					} else if nested := parsed.NestedConflict(); nested != "" {
+						forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, fmt.Errorf("conflicting %s field", nested))
+					}
 					// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
 				} else {
 					forward, blockErr = r.server.handleWSTurnParsed(r.turnCtx, r.req, r.state, r.wsState, ev.msgType, ev.payload, &parsed, nil)
@@ -1076,6 +1082,12 @@ func updateWSSessionFromUpdateParsed(wsState *wsSessionState, parsed *protocol.P
 	if parsed.HasConflict(protocol.FieldSession) {
 		return errors.New("conflicting session field")
 	}
+	if conflict := parsed.ConflictMask(protocol.WSGuardedMask); conflict != "" {
+		return fmt.Errorf("conflicting %s field", conflict)
+	}
+	if nested := parsed.NestedConflict(); nested != "" {
+		return fmt.Errorf("conflicting %s field", nested)
+	}
 	rawSession, hasSession := parsed.Raw(protocol.FieldSession)
 	if !hasSession || bytes.Equal(bytes.TrimSpace(rawSession), []byte("null")) {
 		return nil
@@ -1117,7 +1129,7 @@ func (s *Server) seedWSStateBestEffortParsed(r *http.Request, credential string,
 	if wsState == nil || parsed == nil || !parsed.IsObject() {
 		return
 	}
-	if parsed.ConflictMask(protocol.WSSeedMask) != "" {
+	if parsed.ConflictMask(protocol.WSSeedMask) != "" || parsed.NestedConflict() != "" {
 		return
 	}
 	if rawModel, ok := parsed.Raw(protocol.FieldModel); ok && len(rawModel) > 0 && rawModel[0] == '"' {

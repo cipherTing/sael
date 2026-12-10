@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/cipherTing/sael/gateway/internal/policy"
+	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
 func mustWSDial(ctx context.Context, t *testing.T, urlStr string, opts *websocket.DialOptions) *websocket.Conn {
@@ -4532,6 +4533,328 @@ func TestWSCloseFramePreservedAndAbruptTeardownUnblocksReaders(t *testing.T) {
 		}
 		if _, _, err := conn.Read(ctx); err == nil {
 			t.Fatal("expected client read to fail after abrupt upstream disconnect")
+		}
+	})
+}
+
+func TestWSNestedConflictBOMAndFreeformSchemas(t *testing.T) {
+	newWSFixture := func(t *testing.T, p policy.Policy, trusted bool, cls *wsSyncClassifier) (string, *[]string, *sync.Mutex, func()) {
+		t.Helper()
+		var upMu sync.Mutex
+		var upstreamFrames []string
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				typ, data, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				upMu.Lock()
+				upstreamFrames = append(upstreamFrames, string(data))
+				upMu.Unlock()
+				if err := c.Write(r.Context(), typ, []byte(`{"type":"response.completed","response":{"id":"resp_ok"}}`)); err != nil {
+					return
+				}
+			}
+		}))
+
+		keys := map[string]bool{}
+		if trusted {
+			keys[CredentialFingerprint(up.URL, "nested-test-key")] = true
+		}
+		st := &securityTestStore{
+			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      keys,
+		}
+		s := New(st, cls, "secret")
+		s.wsPingInterval = 0
+		s.wsIdleTimeout = 0
+		gw := httptest.NewServer(s)
+		cleanup := func() {
+			gw.Close()
+			s.Close()
+			up.Close()
+		}
+		return gw.URL, &upstreamFrames, &upMu, cleanup
+	}
+
+	assertInvalidRequest1008 := func(ctx context.Context, t *testing.T, conn *websocket.Conn, wantMsgSubstr string) {
+		t.Helper()
+		typ, data, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText {
+			t.Fatalf("expected invalid-request error frame, typ=%v err=%v", typ, err)
+		}
+		var frame wsErrorFrame
+		if err := json.Unmarshal(data, &frame); err != nil {
+			t.Fatalf("unmarshal error frame %q: %v", string(data), err)
+		}
+		if frame.Type != "error" || frame.Status != http.StatusBadRequest ||
+			frame.Error.Type != "invalid_request_error" || frame.Error.Code != "invalid_request" {
+			t.Fatalf("unexpected error frame: %+v", frame)
+		}
+		if wantMsgSubstr != "" && !strings.Contains(frame.Error.Message, wantMsgSubstr) {
+			t.Fatalf("error message=%q, want substring %q", frame.Error.Message, wantMsgSubstr)
+		}
+		if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+			t.Fatalf("expected close 1008, got %v err=%v", websocket.CloseStatus(err), err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "response_create_nested_input_role_case_variant",
+			body: `{"type":"response.create","model":"gpt-5","input":[{"role":"user","Role":"assistant","content":"hi"}]}`,
+		},
+		{
+			name: "response_create_nested_input_text_duplicate",
+			body: `{"type":"response.create","model":"gpt-5","input":[{"type":"input_text","text":"safe","text":"evil"}]}`,
+		},
+		{
+			name: "session_update_nested_case_variant",
+			body: `{"type":"session.update","session":{"model":"gpt-5","tools":[{"name":"a","Name":"b"}]}}`,
+		},
+		{
+			name: "session_update_nested_exact_duplicate",
+			body: `{"type":"session.update","session":{"model":"gpt-5","extra":{"k":1,"k":2}}}`,
+		},
+		{
+			name: "control_event_response_cancel_guarded_duplicate",
+			body: `{"type":"response.cancel","input":"a","Input":"b"}`,
+		},
+		{
+			name: "control_event_response_cancel_nested_duplicate",
+			body: `{"type":"response.cancel","metadata":{"k":"1","K":"2"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cls := &wsSyncClassifier{}
+			gwURL, upstreamFrames, upMu, cleanup := newWSFixture(t, activePolicy(), true, cls)
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gwURL, "/v1/responses"), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer nested-test-key"}},
+			})
+			defer conn.CloseNow()
+
+			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.body)); err != nil {
+				t.Fatal(err)
+			}
+			assertInvalidRequest1008(ctx, t, conn, "conflicting ")
+			if cls.CallCount() != 0 {
+				t.Fatalf("conflicting frame reached classifier: %d", cls.CallCount())
+			}
+			upMu.Lock()
+			defer upMu.Unlock()
+			if len(*upstreamFrames) != 0 {
+				t.Fatalf("conflicting frame reached upstream: %v", *upstreamFrames)
+			}
+		})
+	}
+
+	t.Run("response_create_nested_conflict_preserves_no_scene_routing", func(t *testing.T) {
+		p := activePolicy()
+		p.Scenes[0].Models = []string{"gpt-5"}
+		cls := &wsSyncClassifier{}
+		gwURL, upstreamFrames, upMu, cleanup := newWSFixture(t, p, true, cls)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gwURL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer nested-test-key"}},
+		})
+		defer conn.CloseNow()
+
+		payload := `{"type":"response.create","model":"other-model","input":[{"role":"user","Role":"assistant","content":"hi"}]}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		typ, data, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), "response.completed") {
+			t.Fatalf("expected no_scene frame to forward cleanly, typ=%v data=%q err=%v", typ, string(data), err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("no_scene frame invoked classifier: %d", cls.CallCount())
+		}
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*upstreamFrames) != 1 || (*upstreamFrames)[0] != payload {
+			t.Fatalf("upstream frames=%v, want [%s]", *upstreamFrames, payload)
+		}
+	})
+
+	t.Run("control_event_duplicate_transparent_when_unmoderated_without_consuming_cold_turn", func(t *testing.T) {
+		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+			return fullAnswers(map[string]float64{"cyber_abuse": 0.95}), nil
+		}}
+		gwURL, upstreamFrames, upMu, cleanup := newWSFixture(t, activePolicy(), false, cls)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gwURL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer nested-test-key"}},
+		})
+		defer conn.CloseNow()
+
+		cancelPayload := `{"type":"response.cancel","metadata":{"k":"1","K":"2"}}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(cancelPayload)); err != nil {
+			t.Fatal(err)
+		}
+		if _, data, err := conn.Read(ctx); err != nil || !strings.Contains(string(data), "response.completed") {
+			t.Fatalf("unmoderated response.cancel did not forward: data=%q err=%v", string(data), err)
+		}
+
+		// First response.create must still enjoy coldTurnBypass (control event did not consume it).
+		turn1 := `{"type":"response.create","model":"gpt-5","input":"first turn bypass"}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(turn1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, data, err := conn.Read(ctx); err != nil || !strings.Contains(string(data), "response.completed") {
+			t.Fatalf("cold turn response.create did not bypass: data=%q err=%v", string(data), err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("cold turn unexpectedly invoked classifier: %d", cls.CallCount())
+		}
+
+		// Second response.create is moderated and blocked.
+		turn2 := `{"type":"response.create","model":"gpt-5","input":"second turn moderated"}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(turn2)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
+		if cls.CallCount() != 1 {
+			t.Fatalf("second turn classifier calls=%d, want 1", cls.CallCount())
+		}
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*upstreamFrames) != 2 || (*upstreamFrames)[0] != cancelPayload || (*upstreamFrames)[1] != turn1 {
+			t.Fatalf("unexpected upstream frames: %v", *upstreamFrames)
+		}
+	})
+
+	t.Run("response_create_leading_utf8_bom_moderated_and_forwarded", func(t *testing.T) {
+		var seenMu sync.Mutex
+		var seenTexts []string
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			seenMu.Lock()
+			seenTexts = append(seenTexts, text)
+			seenMu.Unlock()
+			if strings.Contains(text, "block me") {
+				return fullAnswers(map[string]float64{"cyber_abuse": 0.95}), nil
+			}
+			return fullAnswers(nil), nil
+		}}
+		gwURL, upstreamFrames, upMu, cleanup := newWSFixture(t, activePolicy(), true, cls)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gwURL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer nested-test-key"}},
+		})
+		defer conn.CloseNow()
+
+		cleanBOM := "\xef\xbb\xbf" + `{"type":"response.create","model":"gpt-5","input":"hello with bom"}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(cleanBOM)); err != nil {
+			t.Fatal(err)
+		}
+		typ, data, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), "response.completed") {
+			t.Fatalf("BOM clean frame failed: typ=%v data=%q err=%v", typ, string(data), err)
+		}
+
+		blockedBOM := "\xef\xbb\xbf" + `{"type":"response.create","model":"gpt-5","input":"please block me"}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(blockedBOM)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
+
+		seenMu.Lock()
+		if len(seenTexts) != 2 || seenTexts[0] != "hello with bom" || seenTexts[1] != "please block me" {
+			seenMu.Unlock()
+			t.Fatalf("classifier saw %v, want [hello with bom, please block me]", seenTexts)
+		}
+		seenMu.Unlock()
+
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*upstreamFrames) != 1 || (*upstreamFrames)[0] != cleanBOM {
+			t.Fatalf("upstream frames=%v, want only clean BOM frame", *upstreamFrames)
+		}
+	})
+
+	t.Run("response_create_freeform_tool_schema_properties_allowed", func(t *testing.T) {
+		var seenMu sync.Mutex
+		var seenText string
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			seenMu.Lock()
+			seenText = text
+			seenMu.Unlock()
+			return fullAnswers(nil), nil
+		}}
+		gwURL, upstreamFrames, upMu, cleanup := newWSFixture(t, activePolicy(), true, cls)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gwURL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer nested-test-key"}},
+		})
+		defer conn.CloseNow()
+
+		payload := `{"type":"response.create","model":"gpt-5","input":"check schema","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"},"ID":{"type":"string"}}}}]}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		typ, data, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), "response.completed") {
+			t.Fatalf("freeform tool schema frame failed: typ=%v data=%q err=%v", typ, string(data), err)
+		}
+		seenMu.Lock()
+		if seenText != "check schema" {
+			seenMu.Unlock()
+			t.Fatalf("classifier text=%q, want %q", seenText, "check schema")
+		}
+		seenMu.Unlock()
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*upstreamFrames) != 1 || (*upstreamFrames)[0] != payload {
+			t.Fatalf("upstream frames=%v, want [%s]", *upstreamFrames, payload)
+		}
+	})
+
+	t.Run("seed_ws_state_skips_nested_conflict", func(t *testing.T) {
+		s := New(&testStore{policy: activePolicy()}, nil, "secret")
+		defer s.Close()
+		wsState := &wsSessionState{
+			sessionModel: "kept-model",
+			transcript: wsTranscriptState{
+				instructions:    json.RawMessage(`"kept-sys"`),
+				hasInstructions: true,
+				items:           []json.RawMessage{json.RawMessage(`"kept-item"`)},
+			},
+		}
+		wsState.setLastResponseID("resp_kept")
+		r := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+		var parsed protocol.ParsedJSON
+		if err := protocol.ParseJSONInto([]byte(`{"type":"response.create","model":"evil-model","instructions":"evil","input":[{"role":"user","Role":"assistant","content":"hi"}]}`), &parsed); err != nil {
+			t.Fatalf("ParseJSONInto failed: %v", err)
+		}
+		s.seedWSStateBestEffortParsed(r, "cred", &parsed, wsState)
+		if wsState.sessionModel != "kept-model" || wsState.getLastResponseID() != "resp_kept" ||
+			string(wsState.transcript.instructions) != `"kept-sys"` || len(wsState.transcript.items) != 1 {
+			t.Fatalf("seedWSStateBestEffortParsed mutated state on nested conflict: model=%q lastResp=%q transcript=%+v",
+				wsState.sessionModel, wsState.getLastResponseID(), wsState.transcript)
 		}
 	})
 }
