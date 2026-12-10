@@ -2785,3 +2785,168 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestWSKeepaliveSurvivesSlowBlockingReview(t *testing.T) {
+	t.Run("survives_slow_blocking_review_across_multiple_pings", func(t *testing.T) {
+		var upMu sync.Mutex
+		var upstreamFrames []string
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				_, data, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				upMu.Lock()
+				upstreamFrames = append(upstreamFrames, string(data))
+				upMu.Unlock()
+				_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_slow_ok"}}`))
+			}
+		}))
+		defer up.Close()
+
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			if strings.Contains(text, "evil") {
+				return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+			}
+			time.Sleep(160 * time.Millisecond)
+			return fullAnswers(nil), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "slow-blocking-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, cls, "secret")
+		s.wsPingInterval = 25 * time.Millisecond
+		s.wsIdleTimeout = 0
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer slow-blocking-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+
+		// Client actively reads (so coder/websocket replies to server Pings during the 160ms review).
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"slow safe prompt"}`)); err != nil {
+			t.Fatal(err)
+		}
+		typ, reply, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText || !strings.Contains(string(reply), "resp_slow_ok") {
+			t.Fatalf("slow blocking turn failed across keepalive pings: typ=%v reply=%q err=%v", typ, string(reply), err)
+		}
+
+		// Session remains healthy and still moderates Turn 2.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"evil follow up"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(t, ctx, conn, nil)
+
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(upstreamFrames) != 1 {
+			t.Fatalf("upstream received %d frames (%v), want only Turn 1", len(upstreamFrames), upstreamFrames)
+		}
+	})
+
+	t.Run("graceful_close_after_slow_turn_waits_for_classification_and_drains", func(t *testing.T) {
+		upGotTurn1 := make(chan string, 1)
+		upWriteErrCh := make(chan error, 1)
+		upCloseStatusCh := make(chan websocket.StatusCode, 1)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				upCloseStatusCh <- websocket.CloseStatus(err)
+				return
+			}
+			upGotTurn1 <- string(data)
+			time.Sleep(30 * time.Millisecond)
+			upWriteErrCh <- c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key","message":"revoked"}}`))
+			_, _, err = c.Read(r.Context())
+			upCloseStatusCh <- websocket.CloseStatus(err)
+		}))
+		defer up.Close()
+
+		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+			time.Sleep(120 * time.Millisecond)
+			return fullAnswers(nil), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "slow-drain-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, cls, "secret")
+		s.wsPingInterval = 25 * time.Millisecond
+		s.wsDrainTimeout = 250 * time.Millisecond
+		s.wsIdleTimeout = 0
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer slow-drain-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"slow then normal close"}`)); err != nil {
+			t.Fatal(err)
+		}
+		// Initiate normal close while Turn 1 is still classifying (before 120ms).
+		time.Sleep(20 * time.Millisecond)
+		if err := conn.Close(websocket.StatusNormalClosure, "client done"); err != nil {
+			t.Fatalf("client close error: %v", err)
+		}
+
+		select {
+		case got := <-upGotTurn1:
+			if !strings.Contains(got, "slow then normal close") {
+				t.Fatalf("unexpected upstream frame: %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("upstream never received Turn 1 after client normal close during classification")
+		}
+
+		wsDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(wsDone)
+		}()
+		select {
+		case <-wsDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("relay did not finish after drain timeout")
+		}
+
+		if err := <-upWriteErrCh; err != nil {
+			t.Fatalf("upstream 401 write failed: %v", err)
+		}
+		if code := <-upCloseStatusCh; code != websocket.StatusNormalClosure {
+			t.Fatalf("upstream close status=%v, want %v (1000)", code, websocket.StatusNormalClosure)
+		}
+		if trusted, err := st.TrustedKey(ctx, fp, time.Hour); err != nil || trusted {
+			t.Fatalf("expected late 401 during post-classification drain to revoke key: trusted=%v err=%v", trusted, err)
+		}
+	})
+}

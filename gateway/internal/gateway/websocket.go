@@ -413,6 +413,12 @@ func writeWSErrorFrame(ctx context.Context, conn *websocket.Conn, writeMu *sync.
 	return conn.Write(ctx, websocket.MessageText, data)
 }
 
+type wsClientEvent struct {
+	msgType websocket.MessageType
+	payload []byte
+	closeCE *websocket.CloseError
+}
+
 type wsRelay struct {
 	server              *Server
 	shutdownCtx         context.Context
@@ -431,6 +437,7 @@ type wsRelay struct {
 	idleStart           time.Time
 	lastActivityNS      atomic.Int64
 	upstreamDone        chan struct{}
+	clientEvents        chan wsClientEvent
 }
 
 func (r *wsRelay) markActivity() {
@@ -618,7 +625,7 @@ func (r *wsRelay) drainUpstreamOnNormalClose(ce websocket.CloseError) {
 	}
 }
 
-func (r *wsRelay) pumpClient() {
+func (r *wsRelay) readClient() {
 	for {
 		msgType, payload, err := r.clientConn.Read(r.relayCtx)
 		if err != nil {
@@ -627,7 +634,14 @@ func (r *wsRelay) pumpClient() {
 			}
 			var ce websocket.CloseError
 			if errors.As(err, &ce) && ce.Code == websocket.StatusNormalClosure {
-				r.drainUpstreamOnNormalClose(ce)
+				// Mark client closing immediately so keepalive stops pinging the closed client
+				// while any previously read turn finishes moderation before upstream drain.
+				r.wsState.clientDraining.Store(true)
+				r.wsState.clientStopped.Store(true)
+				select {
+				case r.clientEvents <- wsClientEvent{closeCE: &ce}:
+				case <-r.relayCtx.Done():
+				}
 				return
 			}
 			if r.wsState.tearingDown.CompareAndSwap(false, true) {
@@ -642,17 +656,40 @@ func (r *wsRelay) pumpClient() {
 			return
 		}
 		r.markActivity()
+		select {
+		case r.clientEvents <- wsClientEvent{msgType: msgType, payload: payload}:
+		case <-r.relayCtx.Done():
+			return
+		}
+	}
+}
+
+func (r *wsRelay) processClientFrames() {
+	for {
+		var ev wsClientEvent
+		select {
+		case ev = <-r.clientEvents:
+		case <-r.relayCtx.Done():
+			return
+		}
+		if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+			return
+		}
+		if ev.closeCE != nil {
+			r.drainUpstreamOnNormalClose(*ev.closeCE)
+			return
+		}
 		forward := true
 		var blockErr *wsBlockError
-		if msgType == websocket.MessageText {
-			if eventType, isObject := parseWSEventType(payload); isObject && eventType == "session.update" {
-				if updateErr := updateWSSessionFromUpdate(r.wsState, payload); updateErr != nil {
+		if ev.msgType == websocket.MessageText {
+			if eventType, isObject := parseWSEventType(ev.payload); isObject && eventType == "session.update" {
+				if updateErr := updateWSSessionFromUpdate(r.wsState, ev.payload); updateErr != nil {
 					forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
 				}
 			} else if isObject && isWSControlEvent(eventType) {
 				// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
 			} else {
-				forward, blockErr = r.server.handleWSTurn(r.turnCtx, r.req, r.state, r.wsState, msgType, payload)
+				forward, blockErr = r.server.handleWSTurn(r.turnCtx, r.req, r.state, r.wsState, ev.msgType, ev.payload)
 			}
 		}
 		if !forward {
@@ -673,7 +710,7 @@ func (r *wsRelay) pumpClient() {
 		if r.wsState.tearingDown.Load() || r.shutdownCtx.Err() != nil {
 			return
 		}
-		if err := r.upstreamConn.Write(r.relayCtx, msgType, payload); err != nil {
+		if err := r.upstreamConn.Write(r.relayCtx, ev.msgType, ev.payload); err != nil {
 			if !r.wsState.tearingDown.Load() && r.wsState.tearingDown.CompareAndSwap(false, true) {
 				r.closePeers(0, "", true, true, nil)
 			}
@@ -728,6 +765,7 @@ func (s *Server) relayWebSocket(
 		turnCtx:             turnCtx,
 		idleStart:           time.Now(),
 		upstreamDone:        make(chan struct{}),
+		clientEvents:        make(chan wsClientEvent, 16),
 	}
 
 	var wg sync.WaitGroup
@@ -748,7 +786,8 @@ func (s *Server) relayWebSocket(
 		start(relay.runIdleMonitor)
 	}
 	start(relay.pumpUpstream)
-	start(relay.pumpClient)
+	start(relay.readClient)
+	start(relay.processClientFrames)
 
 	wg.Wait()
 }
