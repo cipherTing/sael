@@ -171,16 +171,16 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	}
 	s.applyForwardedHeaders(dialHeaders, r)
 
-	baseCtx := s.wsContext
-	if baseCtx == nil {
-		baseCtx = context.Background()
+	shutdownCtx := s.wsContext
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
 	}
-	connCtx, connCancel := context.WithCancel(baseCtx)
-	defer connCancel()
+	dialCtx, dialCancel := context.WithCancel(shutdownCtx)
+	defer dialCancel()
 
 	var rawMu sync.Mutex
 	var upstreamRawConn net.Conn
-	dialCtx := httptrace.WithClientTrace(connCtx, &httptrace.ClientTrace{
+	dialTraceCtx := httptrace.WithClientTrace(dialCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			rawMu.Lock()
 			upstreamRawConn = info.Conn
@@ -194,7 +194,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 			return http.ErrUseLastResponse
 		},
 	}
-	upstreamConn, resp, err := websocket.Dial(dialCtx, upstreamWSURL(target, r), &websocket.DialOptions{
+	upstreamConn, resp, err := websocket.Dial(dialTraceCtx, upstreamWSURL(target, r), &websocket.DialOptions{
 		HTTPClient:      dialClient,
 		HTTPHeader:      dialHeaders,
 		Subprotocols:    parseSubprotocols(r.Header),
@@ -244,6 +244,14 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	if sp := upstreamConn.Subprotocol(); sp != "" {
 		negotiatedSubprotocols = []string{sp}
 	}
+	s.reviewMu.Lock()
+	closedBeforeAccept := s.closed
+	s.reviewMu.Unlock()
+	if closedBeforeAccept {
+		_ = upstreamConn.CloseNow()
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	captureW := &wsHijackCapture{ResponseWriter: w}
 	clientConn, err := websocket.Accept(captureW, r, &websocket.AcceptOptions{
 		Subprotocols:       negotiatedSubprotocols,
@@ -274,7 +282,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	s.reviewMu.Unlock()
 	defer s.wsWG.Done()
 
-	s.relayWebSocket(connCtx, connCancel, r, protocolName, state, coldTurnBypass, clientConn, upstreamConn, clientRaw, upRaw)
+	s.relayWebSocket(shutdownCtx, r, protocolName, state, coldTurnBypass, clientConn, upstreamConn, clientRaw, upRaw)
 }
 
 type wsHijackCapture struct {
@@ -330,6 +338,8 @@ type wsSessionState struct {
 	coldTurnBypass bool
 	connFrozen     atomic.Bool
 	clientStopped  atomic.Bool
+	clientDraining atomic.Bool
+	tearingDown    atomic.Bool
 	transcript     wsTranscriptState
 	lastResponseID atomic.Value
 	clientWriteMu  sync.Mutex
@@ -403,9 +413,277 @@ func writeWSErrorFrame(ctx context.Context, conn *websocket.Conn, writeMu *sync.
 	return conn.Write(ctx, websocket.MessageText, data)
 }
 
+type wsRelay struct {
+	server              *Server
+	shutdownCtx         context.Context
+	req                 *http.Request
+	state               *forwardState
+	wsState             *wsSessionState
+	clientConn          *websocket.Conn
+	upstreamConn        *websocket.Conn
+	clientRawConn       net.Conn
+	upstreamRawConn     net.Conn
+	relayCtx            context.Context
+	relayCancel         context.CancelFunc
+	upstreamWriteCtx    context.Context
+	upstreamWriteCancel context.CancelFunc
+	turnCtx             context.Context
+	idleStart           time.Time
+	lastActivityNS      atomic.Int64
+	upstreamDone        chan struct{}
+}
+
+func (r *wsRelay) markActivity() {
+	r.lastActivityNS.Store(int64(time.Since(r.idleStart)))
+}
+
+// closePeers coordinates bounded close handshakes across both peers without deadlocking on stalled writes.
+func (r *wsRelay) closePeers(code websocket.StatusCode, reason string, closeClient, closeUpstream bool, blockErr *wsBlockError) {
+	r.wsState.clientStopped.Store(true)
+	if blockErr != nil && blockErr.writeFrame {
+		// Allow a healthy in-flight upstream->client write to finish cleanly,
+		// while aborting a stalled client write so clientWriteMu cannot deadlock.
+		writeAbortTimer := time.AfterFunc(200*time.Millisecond, r.upstreamWriteCancel)
+		writeCtx, writeCancel := context.WithTimeout(r.shutdownCtx, 2*time.Second)
+		if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
+			_ = writeWSBlock(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.requestID, blockErr.message)
+		} else {
+			_ = writeWSErrorFrame(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
+		}
+		writeCancel()
+		writeAbortTimer.Stop()
+	}
+	if closeClient && validWSCloseCode(code) {
+		writeAbortTimer := time.AfterFunc(200*time.Millisecond, r.upstreamWriteCancel)
+		r.wsState.clientWriteMu.Lock()
+		closeWSBounded(r.clientConn, r.clientRawConn, code, reason, 200*time.Millisecond, nil)
+		r.wsState.clientWriteMu.Unlock()
+		writeAbortTimer.Stop()
+	}
+	r.upstreamWriteCancel()
+	if closeUpstream && validWSCloseCode(code) {
+		closeWSBounded(r.upstreamConn, r.upstreamRawConn, code, reason, 200*time.Millisecond, r.relayCancel)
+	} else {
+		r.relayCancel()
+	}
+}
+
+func (r *wsRelay) watchShutdown() {
+	select {
+	case <-r.shutdownCtx.Done():
+		if r.wsState.tearingDown.CompareAndSwap(false, true) {
+			r.closePeers(websocket.StatusGoingAway, "server shutting down", true, true, nil)
+		}
+	case <-r.relayCtx.Done():
+	}
+}
+
+func (r *wsRelay) runKeepalive() {
+	pingInterval := r.server.wsPingInterval
+	pingTimeout := min(pingInterval, 5*time.Second)
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.relayCtx.Done():
+			return
+		case <-r.shutdownCtx.Done():
+			return
+		case <-ticker.C:
+			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil {
+				return
+			}
+			pingCtx, pingCancel := context.WithTimeout(r.relayCtx, pingTimeout)
+			errCh := make(chan error, 2)
+			expected := 1
+			go func() { errCh <- r.upstreamConn.Ping(pingCtx) }()
+			if !r.wsState.clientStopped.Load() {
+				expected = 2
+				go func() { errCh <- r.clientConn.Ping(pingCtx) }()
+			}
+			var pingErr error
+			for range expected {
+				if err := <-errCh; err != nil && pingErr == nil {
+					pingErr = err
+				}
+			}
+			pingCancel()
+			if pingErr != nil {
+				if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+					return
+				}
+				if r.wsState.tearingDown.CompareAndSwap(false, true) {
+					r.closePeers(websocket.StatusGoingAway, "keepalive timeout", true, true, nil)
+				}
+				return
+			}
+		}
+	}
+}
+
+func (r *wsRelay) runIdleMonitor() {
+	idleTimeout := r.server.wsIdleTimeout
+	timer := time.NewTimer(idleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-r.relayCtx.Done():
+			return
+		case <-r.shutdownCtx.Done():
+			return
+		case <-timer.C:
+			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+				return
+			}
+			idleFor := time.Since(r.idleStart) - time.Duration(r.lastActivityNS.Load())
+			if idleFor < 0 {
+				idleFor = 0
+			}
+			if idleFor < idleTimeout {
+				timer.Reset(idleTimeout - idleFor)
+				continue
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.closePeers(websocket.StatusNormalClosure, "idle timeout", true, true, nil)
+			}
+			return
+		}
+	}
+}
+
+func (r *wsRelay) pumpUpstream() {
+	defer close(r.upstreamDone)
+	for {
+		msgType, payload, err := r.upstreamConn.Read(r.relayCtx)
+		if err != nil {
+			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+				return
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				var code websocket.StatusCode
+				var reason string
+				var ce websocket.CloseError
+				if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
+					code = ce.Code
+					reason = trimCloseReason(ce.Reason)
+				}
+				r.closePeers(code, reason, true, false, nil)
+			}
+			return
+		}
+		r.markActivity()
+		r.server.observeWSUpstreamFrame(r.relayCtx, r.state, r.wsState, msgType, payload)
+		r.wsState.clientWriteMu.Lock()
+		draining := r.wsState.clientDraining.Load()
+		if r.wsState.clientStopped.Load() || r.relayCtx.Err() != nil {
+			r.wsState.clientWriteMu.Unlock()
+			if draining && !r.wsState.tearingDown.Load() && r.relayCtx.Err() == nil && r.shutdownCtx.Err() == nil {
+				continue
+			}
+			return
+		}
+		err = r.clientConn.Write(r.upstreamWriteCtx, msgType, payload)
+		r.wsState.clientWriteMu.Unlock()
+		if err != nil {
+			if r.wsState.clientDraining.Load() && !r.wsState.tearingDown.Load() && r.relayCtx.Err() == nil && r.shutdownCtx.Err() == nil {
+				continue
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.closePeers(0, "", true, true, nil)
+			}
+			return
+		}
+	}
+}
+
+func (r *wsRelay) drainUpstreamOnNormalClose(ce websocket.CloseError) {
+	r.wsState.clientDraining.Store(true)
+	r.wsState.clientStopped.Store(true)
+	if r.server.wsDrainTimeout > 0 {
+		timer := time.NewTimer(r.server.wsDrainTimeout)
+		select {
+		case <-r.upstreamDone:
+			timer.Stop()
+		case <-r.shutdownCtx.Done():
+			timer.Stop()
+			return
+		case <-r.relayCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if r.wsState.tearingDown.CompareAndSwap(false, true) {
+		r.closePeers(ce.Code, trimCloseReason(ce.Reason), false, true, nil)
+	}
+}
+
+func (r *wsRelay) pumpClient() {
+	for {
+		msgType, payload, err := r.clientConn.Read(r.relayCtx)
+		if err != nil {
+			if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+				return
+			}
+			var ce websocket.CloseError
+			if errors.As(err, &ce) && ce.Code == websocket.StatusNormalClosure {
+				r.drainUpstreamOnNormalClose(ce)
+				return
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				var code websocket.StatusCode
+				var reason string
+				if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
+					code = ce.Code
+					reason = trimCloseReason(ce.Reason)
+				}
+				r.closePeers(code, reason, false, true, nil)
+			}
+			return
+		}
+		r.markActivity()
+		forward := true
+		var blockErr *wsBlockError
+		if msgType == websocket.MessageText {
+			if eventType, isObject := parseWSEventType(payload); isObject && eventType == "session.update" {
+				if updateErr := updateWSSessionFromUpdate(r.wsState, payload); updateErr != nil {
+					forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
+				}
+			} else if isObject && isWSControlEvent(eventType) {
+				// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
+			} else {
+				forward, blockErr = r.server.handleWSTurn(r.turnCtx, r.req, r.state, r.wsState, msgType, payload)
+			}
+		}
+		if !forward {
+			if blockErr == nil {
+				if r.shutdownCtx.Err() != nil || r.wsState.tearingDown.Load() {
+					return
+				}
+				if r.wsState.tearingDown.CompareAndSwap(false, true) {
+					r.closePeers(0, "", true, true, nil)
+				}
+				return
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.closePeers(blockErr.closeCode, trimCloseReason(blockErr.closeReason), true, true, blockErr)
+			}
+			return
+		}
+		if r.wsState.tearingDown.Load() || r.shutdownCtx.Err() != nil {
+			return
+		}
+		if err := r.upstreamConn.Write(r.relayCtx, msgType, payload); err != nil {
+			if !r.wsState.tearingDown.Load() && r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.closePeers(0, "", true, true, nil)
+			}
+			return
+		}
+	}
+}
+
 func (s *Server) relayWebSocket(
-	connCtx context.Context,
-	connCancel context.CancelFunc,
+	shutdownCtx context.Context,
 	r *http.Request,
 	_ string,
 	state *forwardState,
@@ -413,115 +691,64 @@ func (s *Server) relayWebSocket(
 	clientConn, upstreamConn *websocket.Conn,
 	clientRawConn, upstreamRawConn net.Conn,
 ) {
-	defer connCancel()
 	defer func() {
 		_ = clientConn.CloseNow()
 		_ = upstreamConn.CloseNow()
 	}()
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
+	}
 
-	relayCtx, relayCancel := context.WithCancel(connCtx)
+	relayCtx, relayCancel := context.WithCancel(context.Background())
 	defer relayCancel()
-	upstreamWriteCtx, upstreamWriteCancel := context.WithCancel(connCtx)
+	upstreamWriteCtx, upstreamWriteCancel := context.WithCancel(context.Background())
 	defer upstreamWriteCancel()
+	turnCtx, turnCancel := context.WithCancel(shutdownCtx)
+	defer turnCancel()
+	stopTurnLink := context.AfterFunc(relayCtx, turnCancel)
+	defer stopTurnLink()
 
 	wsState := &wsSessionState{coldTurnBypass: coldTurnBypass}
 	wsState.lastResponseID.Store("")
 
+	relay := &wsRelay{
+		server:              s,
+		shutdownCtx:         shutdownCtx,
+		req:                 r,
+		state:               state,
+		wsState:             wsState,
+		clientConn:          clientConn,
+		upstreamConn:        upstreamConn,
+		clientRawConn:       clientRawConn,
+		upstreamRawConn:     upstreamRawConn,
+		relayCtx:            relayCtx,
+		relayCancel:         relayCancel,
+		upstreamWriteCtx:    upstreamWriteCtx,
+		upstreamWriteCancel: upstreamWriteCancel,
+		turnCtx:             turnCtx,
+		idleStart:           time.Now(),
+		upstreamDone:        make(chan struct{}),
+	}
+
 	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// upstream -> client
-	go func() {
-		defer wg.Done()
-		for {
-			msgType, payload, err := upstreamConn.Read(relayCtx)
-			if err != nil {
-				if relayCtx.Err() == nil && !wsState.clientStopped.Load() {
-					var ce websocket.CloseError
-					if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
-						closeWSBounded(clientConn, clientRawConn, ce.Code, trimCloseReason(ce.Reason), 200*time.Millisecond, nil)
-					}
-				}
-				relayCancel()
-				return
-			}
-			s.observeWSUpstreamFrame(relayCtx, state, wsState, msgType, payload)
-			wsState.clientWriteMu.Lock()
-			if wsState.clientStopped.Load() || relayCtx.Err() != nil {
-				wsState.clientWriteMu.Unlock()
-				return
-			}
-			err = clientConn.Write(upstreamWriteCtx, msgType, payload)
-			wsState.clientWriteMu.Unlock()
-			if err != nil {
-				relayCancel()
-				return
-			}
-		}
-	}()
-
-	// client -> upstream
-	go func() {
-		defer wg.Done()
-		for {
-			msgType, payload, err := clientConn.Read(relayCtx)
-			if err != nil {
-				if relayCtx.Err() == nil {
-					var ce websocket.CloseError
-					if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
-						closeWSBounded(upstreamConn, upstreamRawConn, ce.Code, trimCloseReason(ce.Reason), 200*time.Millisecond, nil)
-					}
-				}
-				upstreamWriteCancel()
-				relayCancel()
-				return
-			}
-			forward := true
-			var blockErr *wsBlockError
-			if msgType == websocket.MessageText {
-				if eventType, isObject := parseWSEventType(payload); isObject && eventType == "session.update" {
-					if updateErr := updateWSSessionFromUpdate(wsState, payload); updateErr != nil {
-						forward, blockErr = s.handleWSSessionUpdateError(relayCtx, state, wsState, updateErr)
-					}
-				} else if isObject && isWSControlEvent(eventType) {
-					// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
-				} else {
-					forward, blockErr = s.handleWSTurn(relayCtx, r, state, wsState, msgType, payload)
-				}
-			}
-			if !forward {
-				wsState.clientStopped.Store(true)
-				if blockErr != nil {
-					if blockErr.writeFrame {
-						// Allow a healthy in-flight upstream->client write to finish cleanly,
-						// while aborting a stalled client write so clientWriteMu cannot deadlock.
-						writeAbortTimer := time.AfterFunc(200*time.Millisecond, upstreamWriteCancel)
-						writeCtx, writeCancel := context.WithTimeout(connCtx, 2*time.Second)
-						if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
-							_ = writeWSBlock(writeCtx, clientConn, &wsState.clientWriteMu, blockErr.requestID, blockErr.message)
-						} else {
-							_ = writeWSErrorFrame(writeCtx, clientConn, &wsState.clientWriteMu, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
-						}
-						writeCancel()
-						writeAbortTimer.Stop()
-					}
-					upstreamWriteCancel()
-					reason := trimCloseReason(blockErr.closeReason)
-					closeWSBounded(clientConn, clientRawConn, blockErr.closeCode, reason, 200*time.Millisecond, nil)
-					closeWSBounded(upstreamConn, upstreamRawConn, blockErr.closeCode, reason, 200*time.Millisecond, relayCancel)
-					return
-				}
-				upstreamWriteCancel()
-				relayCancel()
-				return
-			}
-			if err := upstreamConn.Write(relayCtx, msgType, payload); err != nil {
-				upstreamWriteCancel()
-				relayCancel()
-				return
-			}
-		}
-	}()
+	start := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+	if shutdownCtx.Done() != nil {
+		start(relay.watchShutdown)
+	}
+	if s.wsPingInterval > 0 {
+		start(relay.runKeepalive)
+	}
+	if s.wsIdleTimeout > 0 {
+		start(relay.runIdleMonitor)
+	}
+	start(relay.pumpUpstream)
+	start(relay.pumpClient)
 
 	wg.Wait()
 }
