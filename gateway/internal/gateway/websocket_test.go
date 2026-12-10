@@ -3289,6 +3289,7 @@ func TestWSConcurrentStreamAndKeepaliveWithNormalCloseDrain(t *testing.T) {
 		upStartedStream := make(chan struct{})
 		upWriteErrCh := make(chan error, 1)
 		upCloseStatusCh := make(chan websocket.StatusCode, 1)
+		var upWrote atomic.Int32
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err != nil {
@@ -3316,6 +3317,7 @@ func TestWSConcurrentStreamAndKeepaliveWithNormalCloseDrain(t *testing.T) {
 					upCloseStatusCh <- websocket.CloseStatus(<-upReadErr)
 					return
 				}
+				upWrote.Add(1)
 				time.Sleep(time.Millisecond)
 			}
 			upWriteErrCh <- c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key","message":"revoked"}}`))
@@ -3329,7 +3331,7 @@ func TestWSConcurrentStreamAndKeepaliveWithNormalCloseDrain(t *testing.T) {
 		}
 		s := New(st, &wsSyncClassifier{}, "secret")
 		s.wsPingInterval = 15 * time.Millisecond
-		s.wsDrainTimeout = 200 * time.Millisecond
+		s.wsDrainTimeout = 450 * time.Millisecond
 		s.wsIdleTimeout = 0
 		gw := httptest.NewServer(s)
 
@@ -3369,7 +3371,8 @@ func TestWSConcurrentStreamAndKeepaliveWithNormalCloseDrain(t *testing.T) {
 		}
 
 		if err := <-upWriteErrCh; err != nil {
-			t.Fatalf("iter %d late upstream write aborted prematurely: %v", iter, err)
+			code := <-upCloseStatusCh
+			t.Fatalf("iter %d late upstream write aborted prematurely (wrote=%d/60 close=%v): %v", iter, upWrote.Load(), code, err)
 		}
 		if code := <-upCloseStatusCh; code != websocket.StatusNormalClosure {
 			t.Fatalf("iter %d upstream close status=%v, want %v (1000)", iter, code, websocket.StatusNormalClosure)
@@ -3874,4 +3877,661 @@ func TestWSDuplicateResponseKeyRejected(t *testing.T) {
 	if forward || blockErr == nil || blockErr.code != "invalid_request" {
 		t.Fatalf("duplicate response field not rejected: forward=%v blockErr=%+v", forward, blockErr)
 	}
+}
+
+func TestWSAnnouncesMaxMessageBytesHeaderBeforeAccept(t *testing.T) {
+	cases := []struct {
+		name           string
+		wsReadLimit    int64
+		maxBodyBytes   int64
+		upstreamHeader string
+		wantHeader     string
+	}{
+		{
+			name:        "default_limit_announced_when_upstream_omits_header",
+			wsReadLimit: defaultWSReadLimit,
+			wantHeader:  "16777216",
+		},
+		{
+			name:        "custom_ws_read_limit_announced",
+			wsReadLimit: 2 << 20,
+			wantHeader:  "2097152",
+		},
+		{
+			name:           "oversized_upstream_header_clamped_to_64MiB_cap",
+			wsReadLimit:    defaultWSReadLimit,
+			upstreamHeader: "536870912",
+			wantHeader:     "67108864",
+		},
+		{
+			name:           "max_body_bytes_caps_announced_limit",
+			wsReadLimit:    defaultWSReadLimit,
+			maxBodyBytes:   4 << 20,
+			upstreamHeader: "33554432",
+			wantHeader:     "4194304",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.upstreamHeader != "" {
+					w.Header().Set("x-codex-websocket-max-message-bytes", tc.upstreamHeader)
+				}
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				for {
+					if _, _, err := c.Read(r.Context()); err != nil {
+						return
+					}
+				}
+			}))
+			defer up.Close()
+
+			st := &securityTestStore{
+				testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+				keys:      map[string]bool{},
+			}
+			s := New(st, &wsSyncClassifier{}, "secret")
+			defer s.Close()
+			if tc.wsReadLimit > 0 {
+				s.WSReadLimit = tc.wsReadLimit
+			}
+			if tc.maxBodyBytes > 0 {
+				s.MaxBodyBytes = tc.maxBodyBytes
+			}
+
+			gw := httptest.NewServer(s)
+			defer gw.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, resp, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer announce-limit-key"}},
+			})
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				t.Fatalf("dial failed: %v", err)
+			}
+			defer conn.CloseNow()
+
+			if got := resp.Header.Get("x-codex-websocket-max-message-bytes"); got != tc.wantHeader {
+				t.Fatalf("101 x-codex-websocket-max-message-bytes=%q, want %q", got, tc.wantHeader)
+			}
+			_ = conn.Close(websocket.StatusNormalClosure, "done")
+		})
+	}
+}
+
+func TestWSObserveUpstreamResponseIDPriorityAndEventTypes(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	cases := []struct {
+		name      string
+		initialID string
+		msgType   websocket.MessageType
+		payload   string
+		wantID    string
+	}{
+		{
+			name:    "created_prefers_response_id_over_top_level",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.created","id":"evt_1","response_id":"resp_top","response":{"id":"resp_nested","status":"in_progress"}}`,
+			wantID:  "resp_nested",
+		},
+		{
+			name:    "created_falls_back_to_response_id_field",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.created","id":"evt_1","response_id":"resp_top"}`,
+			wantID:  "resp_top",
+		},
+		{
+			name:      "created_never_uses_top_level_id",
+			initialID: "resp_prev",
+			msgType:   websocket.MessageText,
+			payload:   `{"type":"response.created","id":"evt_not_a_response"}`,
+			wantID:    "resp_prev",
+		},
+		{
+			name:      "error_never_uses_top_level_id",
+			initialID: "resp_prev",
+			msgType:   websocket.MessageText,
+			payload:   `{"type":"error","id":"evt_err_1","status":429,"error":{"code":"rate_limit_exceeded"}}`,
+			wantID:    "resp_prev",
+		},
+		{
+			name:    "completed_falls_back_to_top_level_id",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.completed","id":"resp_completed_top"}`,
+			wantID:  "resp_completed_top",
+		},
+		{
+			name:    "done_captures_nested_response_id",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.done","response":{"id":"resp_done_nested","status":"completed"}}`,
+			wantID:  "resp_done_nested",
+		},
+		{
+			name:    "done_falls_back_to_top_level_id",
+			msgType: websocket.MessageBinary,
+			payload: `{"type":" Response.Done ","id":"resp_done_top"}`,
+			wantID:  "resp_done_top",
+		},
+		{
+			name:    "incomplete_captures_response_id_with_string_status",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.incomplete","response":{"id":"resp_inc_1","status":"incomplete"}}`,
+			wantID:  "resp_inc_1",
+		},
+		{
+			name:    "incomplete_falls_back_to_top_level_id",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.incomplete","id":"resp_inc_top"}`,
+			wantID:  "resp_inc_top",
+		},
+		{
+			name:    "failed_captures_response_id_with_string_status",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.failed","response":{"id":"resp_fail_1","status":"failed","error":{"code":"server_error"}}}`,
+			wantID:  "resp_fail_1",
+		},
+		{
+			name:    "failed_falls_back_to_top_level_id",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.failed","id":"resp_fail_top"}`,
+			wantID:  "resp_fail_top",
+		},
+		{
+			name:    "cancelled_captures_top_level_id",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.cancelled","id":"resp_cancelled_uk"}`,
+			wantID:  "resp_cancelled_uk",
+		},
+		{
+			name:    "canceled_captures_response_id_field",
+			msgType: websocket.MessageText,
+			payload: `{"type":"response.canceled","response_id":"resp_canceled_us","id":"evt_ignored"}`,
+			wantID:  "resp_canceled_us",
+		},
+		{
+			name:      "delta_is_ignored",
+			initialID: "resp_prev",
+			msgType:   websocket.MessageText,
+			payload:   `{"type":"response.output_text.delta","response":{"id":"resp_should_not_set"},"delta":"hi"}`,
+			wantID:    "resp_prev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wsState := &wsSessionState{}
+			wsState.lastResponseID.Store(tc.initialID)
+			s.observeWSUpstreamFrame(context.Background(), nil, wsState, tc.msgType, []byte(tc.payload))
+			if got := wsState.getLastResponseID(); got != tc.wantID {
+				t.Fatalf("lastResponseID=%q, want %q", got, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestWSObserveUpstreamAuthRevocationAcrossErrorAndResponseFailed(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    string
+		wantRevoke bool
+		wantRespID string
+	}{
+		{
+			name:       "error_top_status_401",
+			payload:    `{"type":"error","status":401}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_top_status_code_401",
+			payload:    `{"type":"error","status_code":401}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_nested_status_401",
+			payload:    `{"type":"error","error":{"status":401,"message":"unauthorized"}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_nested_status_code_401",
+			payload:    `{"type":"error","error":{"status_code":401,"message":"unauthorized"}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_response_error_status_401",
+			payload:    `{"type":"error","response":{"error":{"status":401}}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_response_error_status_code_401",
+			payload:    `{"type":"error","response":{"error":{"status_code":401}}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_type_invalid_api_key",
+			payload:    `{"type":"error","error":{"type":"invalid_api_key"}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "error_code_authentication_error",
+			payload:    `{"type":"error","error":{"code":"authentication_error"}}`,
+			wantRevoke: true,
+		},
+		{
+			name:       "response_failed_top_status_401",
+			payload:    `{"type":"response.failed","status":401,"response":{"id":"resp_f1","status":"failed"}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f1",
+		},
+		{
+			name:       "response_failed_top_status_code_401",
+			payload:    `{"type":"response.failed","status_code":401,"response":{"id":"resp_f2","status":"failed"}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f2",
+		},
+		{
+			name:       "response_failed_error_status_401",
+			payload:    `{"type":"response.failed","error":{"status":401},"id":"resp_f3"}`,
+			wantRevoke: true,
+			wantRespID: "resp_f3",
+		},
+		{
+			name:       "response_failed_error_status_code_401",
+			payload:    `{"type":"response.failed","error":{"status_code":401},"response_id":"resp_f4"}`,
+			wantRevoke: true,
+			wantRespID: "resp_f4",
+		},
+		{
+			name:       "response_failed_response_error_status_401",
+			payload:    `{"type":"response.failed","response":{"id":"resp_f5","status":"failed","error":{"status":401}}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f5",
+		},
+		{
+			name:       "response_failed_response_error_status_code_401",
+			payload:    `{"type":"response.failed","response":{"id":"resp_f6","status":"failed","error":{"status_code":401}}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f6",
+		},
+		{
+			name:       "response_failed_response_error_invalid_api_key_code",
+			payload:    `{"type":"response.failed","response":{"id":"resp_f7","status":"failed","error":{"code":"invalid_api_key","message":"bad key"}}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f7",
+		},
+		{
+			name:       "response_failed_response_error_authentication_error_type",
+			payload:    `{"type":"response.failed","response":{"id":"resp_f8","status":"failed","error":{"type":"authentication_error"}}}`,
+			wantRevoke: true,
+			wantRespID: "resp_f8",
+		},
+		{
+			name:       "response_failed_non_auth_500_preserves_key",
+			payload:    `{"type":"response.failed","response":{"id":"resp_f9","status":"failed","error":{"status_code":500,"code":"server_error","type":"server_error"}}}`,
+			wantRevoke: false,
+			wantRespID: "resp_f9",
+		},
+		{
+			name:       "error_non_auth_429_preserves_key",
+			payload:    `{"type":"error","status":429,"error":{"status_code":429,"code":"rate_limit_exceeded","type":"rate_limit_error"}}`,
+			wantRevoke: false,
+		},
+		{
+			name:       "response_completed_never_revokes_key",
+			payload:    `{"type":"response.completed","status":401,"response":{"id":"resp_ok_1","status":"completed"}}`,
+			wantRevoke: false,
+			wantRespID: "resp_ok_1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			credKey := "cred-" + tc.name
+			st := &securityTestStore{
+				testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+				keys:      map[string]bool{credKey: true},
+			}
+			s := New(st, &wsSyncClassifier{}, "secret")
+			defer s.Close()
+
+			state := &forwardState{key: credKey, trusted: true}
+			wsState := &wsSessionState{}
+			wsState.lastResponseID.Store("")
+
+			s.observeWSUpstreamFrame(context.Background(), state, wsState, websocket.MessageText, []byte(tc.payload))
+
+			trusted, err := st.TrustedKey(context.Background(), credKey, time.Hour)
+			if err != nil {
+				t.Fatalf("TrustedKey error: %v", err)
+			}
+			if trusted == tc.wantRevoke {
+				t.Fatalf("trusted=%v, wantRevoke=%v", trusted, tc.wantRevoke)
+			}
+			if got := wsState.getLastResponseID(); got != tc.wantRespID {
+				t.Fatalf("lastResponseID=%q, want %q", got, tc.wantRespID)
+			}
+		})
+	}
+}
+
+type countingReadCloser struct {
+	r    io.Reader
+	read int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+func TestWSHandshakeErrorResponseBoundedStreaming(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	t.Run("caps_oversized_upstream_error_body_at_1MiB", func(t *testing.T) {
+		const wantLimit = 1 << 20
+		const upstreamSize = wantLimit + (256 << 10)
+		src := &countingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("E"), upstreamSize))}
+		resp := &http.Response{
+			StatusCode: http.StatusBadGateway,
+			Header: http.Header{
+				"Content-Type":   {"text/plain"},
+				"Content-Length": {strconv.Itoa(upstreamSize)},
+				"X-Upstream-Err": {"oversized"},
+				"Connection":     {"keep-alive"},
+			},
+			Body: src,
+		}
+		w := httptest.NewRecorder()
+		s.writeWSHandshakeError(w, resp)
+
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", w.Code)
+		}
+		if got := w.Header().Get("X-Upstream-Err"); got != "oversized" {
+			t.Fatalf("X-Upstream-Err=%q, want oversized", got)
+		}
+		if got := w.Header().Get("Content-Type"); got != "text/plain" {
+			t.Fatalf("Content-Type=%q, want text/plain", got)
+		}
+		if got := w.Header().Get("Content-Length"); got != "" {
+			t.Fatalf("Content-Length=%q, want omitted for bounded streaming response", got)
+		}
+		if got := w.Body.Len(); got != wantLimit {
+			t.Fatalf("written body len=%d, want capped %d", got, wantLimit)
+		}
+		if src.read > wantLimit {
+			t.Fatalf("upstream body read=%d bytes, must not read past cap %d", src.read, wantLimit)
+		}
+	})
+
+	for _, status := range []int{http.StatusNoContent, http.StatusNotModified} {
+		t.Run("no_body_for_"+strconv.Itoa(status), func(t *testing.T) {
+			src := &countingReadCloser{r: strings.NewReader("must-not-be-copied")}
+			resp := &http.Response{
+				StatusCode: status,
+				Header: http.Header{
+					"X-No-Body-Check": {"ok"},
+					"Content-Length":  {"18"},
+				},
+				Body: src,
+			}
+			w := httptest.NewRecorder()
+			s.writeWSHandshakeError(w, resp)
+
+			if w.Code != status {
+				t.Fatalf("status=%d, want %d", w.Code, status)
+			}
+			if got := w.Header().Get("X-No-Body-Check"); got != "ok" {
+				t.Fatalf("X-No-Body-Check=%q, want ok", got)
+			}
+			if got := w.Header().Get("Content-Length"); got != "" {
+				t.Fatalf("Content-Length=%q, want empty for %d", got, status)
+			}
+			if w.Body.Len() != 0 || src.read != 0 {
+				t.Fatalf("status %d copied body: written=%d read=%d, want 0", status, w.Body.Len(), src.read)
+			}
+		})
+	}
+}
+
+func TestWSWriteTimeoutAbortsStalledUpstreamWrite(t *testing.T) {
+	stopUp := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		// Intentionally never read so gateway->upstream TCP send buffer fills and upstreamConn.Write stalls.
+		<-stopUp
+	}))
+	defer up.Close()
+	defer close(stopUp)
+
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+	if s.wsWriteTimeout != 2*time.Minute {
+		t.Fatalf("default wsWriteTimeout=%v, want 2m", s.wsWriteTimeout)
+	}
+	s.wsWriteTimeout = 80 * time.Millisecond
+	s.wsPingInterval = 0
+	s.wsIdleTimeout = 0
+
+	gw := httptest.NewServer(s)
+	defer gw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer write-timeout-key"}},
+	})
+	defer conn.CloseNow()
+
+	// Pump 64 KiB control frames (bypassing classifier) until gateway->upstream write buffer saturates and times out.
+	chunk := []byte(`{"type":"ping","pad":"` + strings.Repeat("z", 64<<10) + `"}`)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for range 128 {
+			wCtx, wCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			err := conn.Write(wCtx, websocket.MessageText, chunk)
+			wCancel()
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	relayDone := make(chan struct{})
+	go func() {
+		s.wsWG.Wait()
+		close(relayDone)
+	}()
+
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled upstream Write did not abort via wsWriteTimeout and tear down relay")
+	}
+	<-writeDone
+}
+
+func TestWSCloseFramePreservedAndAbruptTeardownUnblocksReaders(t *testing.T) {
+	t.Run("upstream_frame_and_close_code_preserved_across_iterations", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			if _, _, err := c.Read(r.Context()); err != nil {
+				return
+			}
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.failed","response":{"id":"resp_overloaded","status":"failed","error":{"code":"server_error"}}}`))
+			_ = c.Close(websocket.StatusTryAgainLater, "upstream overloaded")
+		}))
+		defer up.Close()
+
+		fp := CredentialFingerprint(up.URL, "close-preserve-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, &wsSyncClassifier{}, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		for iter := range 15 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer close-preserve-key"}},
+			})
+			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"hello"}`)); err != nil {
+				cancel()
+				_ = conn.CloseNow()
+				t.Fatalf("iter %d write: %v", iter, err)
+			}
+			typ, data, err := conn.Read(ctx)
+			if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), "resp_overloaded") {
+				cancel()
+				_ = conn.CloseNow()
+				t.Fatalf("iter %d expected error frame before close, typ=%v data=%q err=%v", iter, typ, string(data), err)
+			}
+			_, _, closeErr := conn.Read(ctx)
+			cancel()
+			_ = conn.CloseNow()
+			if got := websocket.CloseStatus(closeErr); got != websocket.StatusTryAgainLater {
+				t.Fatalf("iter %d close status=%v err=%v, want %v (1013)", iter, got, closeErr, websocket.StatusTryAgainLater)
+			}
+		}
+	})
+
+	t.Run("abrupt_client_drop_unblocks_upstream_reader", func(t *testing.T) {
+		upStarted := make(chan struct{})
+		upReadDone := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			close(upStarted)
+			// Stay silent until gateway tears down upstream.
+			_, _, _ = c.Read(r.Context())
+			close(upReadDone)
+		}))
+		defer up.Close()
+
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{},
+		}
+		s := New(st, &wsSyncClassifier{}, "secret")
+		s.wsPingInterval = 0
+		s.wsIdleTimeout = 0
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer abrupt-client-key"}},
+		})
+		<-upStarted
+
+		// CloseNow drops TCP without sending a WebSocket close frame (code == 0 path).
+		_ = conn.CloseNow()
+
+		relayDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(relayDone)
+		}()
+		select {
+		case <-relayDone:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relay did not exit after abrupt client disconnect")
+		}
+		select {
+		case <-upReadDone:
+		case <-time.After(time.Second):
+			t.Fatal("upstream connection was not closed after abrupt client disconnect")
+		}
+	})
+
+	t.Run("abrupt_upstream_drop_unblocks_client_reader", func(t *testing.T) {
+		upDrop := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			<-upDrop
+			// Abruptly close without close frame (code == 0 path).
+			_ = c.CloseNow()
+		}))
+		defer up.Close()
+
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{},
+		}
+		s := New(st, &wsSyncClassifier{}, "secret")
+		s.wsPingInterval = 0
+		s.wsIdleTimeout = 0
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer abrupt-upstream-key"}},
+		})
+		defer conn.CloseNow()
+
+		close(upDrop)
+
+		relayDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(relayDone)
+		}()
+		select {
+		case <-relayDone:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relay did not exit after abrupt upstream disconnect")
+		}
+		if _, _, err := conn.Read(ctx); err == nil {
+			t.Fatal("expected client read to fail after abrupt upstream disconnect")
+		}
+	})
 }

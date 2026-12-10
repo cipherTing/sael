@@ -215,6 +215,7 @@ type Server struct {
 	wsCancel               context.CancelFunc
 	wsWG                   sync.WaitGroup
 	wsDialTimeout          time.Duration
+	wsWriteTimeout         time.Duration
 	wsPingInterval         time.Duration
 	wsIdleTimeout          time.Duration
 	wsDrainTimeout         time.Duration
@@ -256,6 +257,7 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 		wsContext:              wsCtx,
 		wsCancel:               wsCancel,
 		wsDialTimeout:          15 * time.Second,
+		wsWriteTimeout:         defaultWSWriteTimeout,
 		wsPingInterval:         30 * time.Second,
 		wsIdleTimeout:          time.Hour,
 		wsDrainTimeout:         1200 * time.Millisecond,

@@ -28,10 +28,12 @@ import (
 )
 
 const (
-	defaultWSReadLimit      int64 = 16 << 20
-	maxWSAnnouncedReadLimit int64 = 64 << 20
-	wsClientQueueMaxFrames        = 2
-	wsClientQueueMaxBytes   int64 = 8 << 20
+	defaultWSReadLimit       int64 = 16 << 20
+	maxWSAnnouncedReadLimit  int64 = 64 << 20
+	maxWSHandshakeErrorBytes int64 = 1 << 20
+	defaultWSWriteTimeout          = 2 * time.Minute
+	wsClientQueueMaxFrames         = 2
+	wsClientQueueMaxBytes    int64 = 8 << 20
 )
 
 var hopByHopHeaders = map[string]struct{}{
@@ -180,6 +182,23 @@ func (s *Server) effectiveWSReadLimit(resp *http.Response) int64 {
 	return limit
 }
 
+func (s *Server) effectiveWSWriteTimeout() time.Duration {
+	if s != nil && s.wsWriteTimeout > 0 {
+		return s.wsWriteTimeout
+	}
+	return defaultWSWriteTimeout
+}
+
+// writeWSMessage bounds each WebSocket write with a timeout derived from
+// context.Background() rather than a relay-scoped cancelable context, so
+// coder/websocket's AfterFunc timeout hook cannot race with teardown and
+// clobber an in-flight error or close frame into a bare EOF.
+func writeWSMessage(conn *websocket.Conn, timeout time.Duration, msgType websocket.MessageType, payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return conn.Write(ctx, msgType, payload)
+}
+
 func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocolName string) {
 	s.reviewMu.Lock()
 	closed := s.closed
@@ -264,19 +283,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 			if resp.StatusCode == http.StatusUnauthorized {
 				s.revokeCredential(r.Context(), state)
 			}
-			var body []byte
-			if resp.Body != nil {
-				body, _ = io.ReadAll(resp.Body)
-			}
-			copyHeadersFiltered(w.Header(), resp.Header, false, "Content-Length")
-			if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified &&
-				(len(body) > 0 || resp.Header.Get("Content-Length") != "") {
-				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			}
-			w.WriteHeader(resp.StatusCode)
-			if len(body) > 0 && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
-				_, _ = w.Write(body)
-			}
+			s.writeWSHandshakeError(w, resp)
 			return
 		}
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -298,12 +305,19 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 		negotiatedSubprotocols = []string{sp}
 	}
 	s.reviewMu.Lock()
-	closedBeforeAccept := s.closed
-	s.reviewMu.Unlock()
-	if closedBeforeAccept {
+	if s.closed {
+		s.reviewMu.Unlock()
 		_ = upstreamConn.CloseNow()
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
+	}
+	s.wsWG.Add(1)
+	s.reviewMu.Unlock()
+	defer s.wsWG.Done()
+
+	readLimit := s.effectiveWSReadLimit(resp)
+	if readLimit > 0 {
+		w.Header().Set("x-codex-websocket-max-message-bytes", strconv.FormatInt(readLimit, 10))
 	}
 	captureW := &wsHijackCapture{ResponseWriter: w}
 	clientConn, err := websocket.Accept(captureW, r, &websocket.AcceptOptions{
@@ -317,22 +331,31 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	}
 	clientRaw := captureW.rawConn
 
-	readLimit := s.effectiveWSReadLimit(resp)
 	clientConn.SetReadLimit(readLimit)
 	upstreamConn.SetReadLimit(readLimit)
 
-	s.reviewMu.Lock()
-	if s.closed {
-		s.reviewMu.Unlock()
+	if shutdownCtx.Err() != nil {
 		_ = clientConn.CloseNow()
 		_ = upstreamConn.CloseNow()
 		return
 	}
-	s.wsWG.Add(1)
-	s.reviewMu.Unlock()
-	defer s.wsWG.Done()
 
 	s.relayWebSocket(shutdownCtx, r, protocolName, state, coldTurnBypass, clientConn, upstreamConn, clientRaw, upRaw)
+}
+
+func wsStatusAllowsBody(status int) bool {
+	return status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified
+}
+
+func (s *Server) writeWSHandshakeError(w http.ResponseWriter, resp *http.Response) {
+	copyHeadersFiltered(w.Header(), resp.Header, false, "Content-Length")
+	w.WriteHeader(resp.StatusCode)
+	if resp.Body == nil || !wsStatusAllowsBody(resp.StatusCode) {
+		return
+	}
+	buf := s.buffers.Get()
+	defer s.buffers.Put(buf)
+	_, _ = io.CopyBuffer(w, io.LimitReader(resp.Body, maxWSHandshakeErrorBytes), buf)
 }
 
 type wsHijackCapture struct {
@@ -352,11 +375,8 @@ func (h *wsHijackCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, brw, err
 }
 
-func closeWSBounded(conn *websocket.Conn, rawConn net.Conn, code websocket.StatusCode, reason string, timeout time.Duration, cancelRead context.CancelFunc) {
+func closeWSBounded(conn *websocket.Conn, rawConn net.Conn, code websocket.StatusCode, reason string, timeout time.Duration) {
 	if conn == nil {
-		if cancelRead != nil {
-			cancelRead()
-		}
 		return
 	}
 	done := make(chan struct{})
@@ -368,15 +388,10 @@ func closeWSBounded(conn *websocket.Conn, rawConn net.Conn, code websocket.Statu
 	defer timer.Stop()
 	select {
 	case <-done:
-		if cancelRead != nil {
-			cancelRead()
-		}
 	case <-timer.C:
 		if rawConn != nil {
+			_ = rawConn.SetDeadline(time.Now())
 			_ = rawConn.Close()
-		}
-		if cancelRead != nil {
-			cancelRead()
 		}
 		_ = conn.CloseNow()
 		<-done
@@ -552,26 +567,63 @@ func (q *wsClientQueue) pop(ctx context.Context) (wsClientEvent, bool) {
 }
 
 type wsRelay struct {
-	server              *Server
-	shutdownCtx         context.Context
-	req                 *http.Request
-	state               *forwardState
-	wsState             *wsSessionState
-	clientConn          *websocket.Conn
-	upstreamConn        *websocket.Conn
-	clientRawConn       net.Conn
-	upstreamRawConn     net.Conn
-	relayCtx            context.Context
-	relayCancel         context.CancelFunc
-	upstreamWriteCtx    context.Context
-	upstreamWriteCancel context.CancelFunc
-	turnCtx             context.Context
-	idleStart           time.Time
-	lastActivityNS      atomic.Int64
-	upstreamDone        chan struct{}
-	clientReadDone      chan struct{}
-	clientReadDoneOnce  sync.Once
-	clientQueue         *wsClientQueue
+	server             *Server
+	shutdownCtx        context.Context
+	req                *http.Request
+	state              *forwardState
+	wsState            *wsSessionState
+	clientConn         *websocket.Conn
+	upstreamConn       *websocket.Conn
+	clientRawConn      net.Conn
+	upstreamRawConn    net.Conn
+	relayCtx           context.Context
+	relayCancel        context.CancelFunc
+	turnCtx            context.Context
+	idleStart          time.Time
+	lastActivityNS     atomic.Int64
+	upstreamDone       chan struct{}
+	clientReadDone     chan struct{}
+	clientReadDoneOnce sync.Once
+	clientQueue        *wsClientQueue
+}
+
+func (r *wsRelay) writeTimeout() time.Duration {
+	return r.server.effectiveWSWriteTimeout()
+}
+
+func (r *wsRelay) abortStalledClientWrite() {
+	if r.clientRawConn != nil {
+		_ = r.clientRawConn.SetWriteDeadline(time.Now())
+		_ = r.clientRawConn.Close()
+		return
+	}
+	if r.clientConn != nil {
+		_ = r.clientConn.CloseNow()
+	}
+}
+
+// lockClientWrite acquires clientWriteMu for teardown writes. If an in-flight
+// upstream->client Write stalls past 200ms on a dead client socket, it forces
+// the client socket closed so closePeers never deadlocks without canceling a
+// context passed to coder/websocket.
+func (r *wsRelay) lockClientWrite() (aborted bool) {
+	var acquired atomic.Bool
+	var didAbort atomic.Bool
+	abortDone := make(chan struct{})
+	timer := time.AfterFunc(200*time.Millisecond, func() {
+		defer close(abortDone)
+		if acquired.Load() {
+			return
+		}
+		didAbort.Store(true)
+		r.abortStalledClientWrite()
+	})
+	r.wsState.clientWriteMu.Lock()
+	acquired.Store(true)
+	if !timer.Stop() {
+		<-abortDone
+	}
+	return didAbort.Load()
 }
 
 func (r *wsRelay) markActivity() {
@@ -602,35 +654,46 @@ func (r *wsRelay) awaitClientNormalClose() bool {
 	return r.wsState.clientDraining.Load()
 }
 
-// closePeers coordinates bounded close handshakes across both peers without deadlocking on stalled writes.
+// closePeers coordinates bounded close handshakes across both peers without
+// deadlocking on stalled writes or canceling contexts passed to coder/websocket.
 func (r *wsRelay) closePeers(code websocket.StatusCode, reason string, closeClient, closeUpstream bool, blockErr *wsBlockError) {
 	r.wsState.clientStopped.Store(true)
-	if blockErr != nil && blockErr.writeFrame {
-		// Allow a healthy in-flight upstream->client write to finish cleanly,
-		// while aborting a stalled client write so clientWriteMu cannot deadlock.
-		writeAbortTimer := time.AfterFunc(200*time.Millisecond, r.upstreamWriteCancel)
-		writeCtx, writeCancel := context.WithTimeout(r.shutdownCtx, 2*time.Second)
-		if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
-			_ = writeWSBlock(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.message)
-		} else {
-			_ = writeWSErrorFrame(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
+
+	writeFrame := blockErr != nil && blockErr.writeFrame
+	sendClientClose := closeClient && validWSCloseCode(code)
+	if writeFrame || sendClientClose {
+		aborted := r.lockClientWrite()
+		if !aborted {
+			var writeErr error
+			if writeFrame {
+				errWriteTimeout := min(2*time.Second, r.writeTimeout())
+				writeCtx, writeCancel := context.WithTimeout(context.Background(), errWriteTimeout)
+				if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
+					writeErr = writeWSBlock(writeCtx, r.clientConn, nil, blockErr.message)
+				} else {
+					writeErr = writeWSErrorFrame(writeCtx, r.clientConn, nil, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
+				}
+				writeCancel()
+			}
+			if writeErr == nil && sendClientClose {
+				closeWSBounded(r.clientConn, r.clientRawConn, code, reason, 200*time.Millisecond)
+			} else if r.clientConn != nil {
+				_ = r.clientConn.CloseNow()
+			}
+		} else if r.clientConn != nil {
+			_ = r.clientConn.CloseNow()
 		}
-		writeCancel()
-		writeAbortTimer.Stop()
-	}
-	if closeClient && validWSCloseCode(code) {
-		writeAbortTimer := time.AfterFunc(200*time.Millisecond, r.upstreamWriteCancel)
-		r.wsState.clientWriteMu.Lock()
-		closeWSBounded(r.clientConn, r.clientRawConn, code, reason, 200*time.Millisecond, nil)
 		r.wsState.clientWriteMu.Unlock()
-		writeAbortTimer.Stop()
+	} else if r.clientConn != nil {
+		_ = r.clientConn.CloseNow()
 	}
-	r.upstreamWriteCancel()
+
 	if closeUpstream && validWSCloseCode(code) {
-		closeWSBounded(r.upstreamConn, r.upstreamRawConn, code, reason, 200*time.Millisecond, r.relayCancel)
-	} else {
-		r.relayCancel()
+		closeWSBounded(r.upstreamConn, r.upstreamRawConn, code, reason, 200*time.Millisecond)
+	} else if r.upstreamConn != nil {
+		_ = r.upstreamConn.CloseNow()
 	}
+	r.relayCancel()
 }
 
 func (r *wsRelay) runMaintenance() {
@@ -684,7 +747,7 @@ func (r *wsRelay) runMaintenance() {
 			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil {
 				return
 			}
-			pingCtx, pingCancel := context.WithTimeout(r.relayCtx, pingTimeout)
+			pingCtx, pingCancel := context.WithTimeout(context.Background(), pingTimeout)
 			upErrCh := make(chan error, 1)
 			go func() { upErrCh <- r.upstreamConn.Ping(pingCtx) }()
 
@@ -730,7 +793,7 @@ func (r *wsRelay) runMaintenance() {
 func (r *wsRelay) pumpUpstream() {
 	defer close(r.upstreamDone)
 	for {
-		msgType, payload, err := r.upstreamConn.Read(r.relayCtx)
+		msgType, payload, err := r.upstreamConn.Read(context.Background())
 		if err != nil {
 			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
 				return
@@ -759,7 +822,7 @@ func (r *wsRelay) pumpUpstream() {
 			}
 			return
 		}
-		err = r.clientConn.Write(r.upstreamWriteCtx, msgType, payload)
+		err = writeWSMessage(r.clientConn, r.writeTimeout(), msgType, payload)
 		r.wsState.clientWriteMu.Unlock()
 		if err != nil {
 			if (r.wsState.clientDraining.Load() || r.awaitClientNormalClose()) &&
@@ -802,7 +865,7 @@ func (r *wsRelay) readClient() {
 		if !r.clientQueue.waitSpace(r.relayCtx, &r.wsState.clientReadPaused, &r.wsState.clientReadPauseGen) {
 			return
 		}
-		msgType, payload, err := r.clientConn.Read(r.relayCtx)
+		msgType, payload, err := r.clientConn.Read(context.Background())
 		if err != nil {
 			if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
 				return
@@ -884,7 +947,7 @@ func (r *wsRelay) processClientFrames() {
 		if r.wsState.tearingDown.Load() || r.shutdownCtx.Err() != nil {
 			return
 		}
-		if err := r.upstreamConn.Write(r.relayCtx, ev.msgType, ev.payload); err != nil {
+		if err := writeWSMessage(r.upstreamConn, r.writeTimeout(), ev.msgType, ev.payload); err != nil {
 			if !r.wsState.tearingDown.Load() && r.wsState.tearingDown.CompareAndSwap(false, true) {
 				r.closePeers(0, "", true, true, nil)
 			}
@@ -912,8 +975,6 @@ func (s *Server) relayWebSocket(
 
 	relayCtx, relayCancel := context.WithCancel(context.Background())
 	defer relayCancel()
-	upstreamWriteCtx, upstreamWriteCancel := context.WithCancel(context.Background())
-	defer upstreamWriteCancel()
 	turnCtx, turnCancel := context.WithCancel(shutdownCtx)
 	defer turnCancel()
 	stopTurnLink := context.AfterFunc(relayCtx, turnCancel)
@@ -923,24 +984,22 @@ func (s *Server) relayWebSocket(
 	wsState.lastResponseID.Store("")
 
 	relay := &wsRelay{
-		server:              s,
-		shutdownCtx:         shutdownCtx,
-		req:                 r,
-		state:               state,
-		wsState:             wsState,
-		clientConn:          clientConn,
-		upstreamConn:        upstreamConn,
-		clientRawConn:       clientRawConn,
-		upstreamRawConn:     upstreamRawConn,
-		relayCtx:            relayCtx,
-		relayCancel:         relayCancel,
-		upstreamWriteCtx:    upstreamWriteCtx,
-		upstreamWriteCancel: upstreamWriteCancel,
-		turnCtx:             turnCtx,
-		idleStart:           time.Now(),
-		upstreamDone:        make(chan struct{}),
-		clientReadDone:      make(chan struct{}),
-		clientQueue:         newWSClientQueue(),
+		server:          s,
+		shutdownCtx:     shutdownCtx,
+		req:             r,
+		state:           state,
+		wsState:         wsState,
+		clientConn:      clientConn,
+		upstreamConn:    upstreamConn,
+		clientRawConn:   clientRawConn,
+		upstreamRawConn: upstreamRawConn,
+		relayCtx:        relayCtx,
+		relayCancel:     relayCancel,
+		turnCtx:         turnCtx,
+		idleStart:       time.Now(),
+		upstreamDone:    make(chan struct{}),
+		clientReadDone:  make(chan struct{}),
+		clientQueue:     newWSClientQueue(),
 	}
 
 	if shutdownCtx.Done() != nil {
@@ -1359,45 +1418,141 @@ func wsPromptGuardBlockError(message string) *wsBlockError {
 	}
 }
 
+var wsObservedUpstreamTypes = [...]string{
+	"response.created",
+	"response.completed",
+	"response.done",
+	"response.failed",
+	"response.incomplete",
+	"response.cancelled",
+	"response.canceled",
+	"error",
+}
+
+type wsUpstreamErrorDetail struct {
+	Type       json.RawMessage `json:"type"`
+	Code       json.RawMessage `json:"code"`
+	Status     json.RawMessage `json:"status"`
+	StatusCode json.RawMessage `json:"status_code"`
+}
+
+type wsUpstreamResponse struct {
+	ID    json.RawMessage `json:"id"`
+	Error json.RawMessage `json:"error"`
+}
+
 type wsUpstreamEvent struct {
-	Type     string `json:"type"`
-	Status   int    `json:"status"`
-	Response *struct {
-		ID string `json:"id"`
-	} `json:"response"`
-	Error *struct {
-		Type string `json:"type"`
-		Code string `json:"code"`
-	} `json:"error"`
+	Type       json.RawMessage `json:"type"`
+	ID         json.RawMessage `json:"id"`
+	ResponseID json.RawMessage `json:"response_id"`
+	Status     json.RawMessage `json:"status"`
+	StatusCode json.RawMessage `json:"status_code"`
+	Response   json.RawMessage `json:"response"`
+	Error      json.RawMessage `json:"error"`
+}
+
+func isWSTerminalResponseEvent(eventType string) bool {
+	switch eventType {
+	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func wsRawJSONString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	s, err := protocol.DecodeJSONString(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func isWSRawUnauthorized(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '"' {
+		return wsRawJSONString(raw) == "401"
+	}
+	return bytes.Equal(raw, []byte("401"))
+}
+
+func isWSAuthErrorDetail(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	var detail wsUpstreamErrorDetail
+	if json.Unmarshal(raw, &detail) != nil {
+		return false
+	}
+	if isWSRawUnauthorized(detail.Status) || isWSRawUnauthorized(detail.StatusCode) {
+		return true
+	}
+	code := strings.ToLower(wsRawJSONString(detail.Code))
+	errType := strings.ToLower(wsRawJSONString(detail.Type))
+	return code == "authentication_error" || code == "invalid_api_key" ||
+		errType == "authentication_error" || errType == "invalid_api_key"
+}
+
+func extractWSUpstreamResponseID(eventType string, evt *wsUpstreamEvent, resp *wsUpstreamResponse) string {
+	if resp != nil {
+		if id := wsRawJSONString(resp.ID); id != "" {
+			return id
+		}
+	}
+	if evt == nil {
+		return ""
+	}
+	if id := wsRawJSONString(evt.ResponseID); id != "" {
+		return id
+	}
+	if isWSTerminalResponseEvent(eventType) {
+		if id := wsRawJSONString(evt.ID); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func (s *Server) observeWSUpstreamFrame(ctx context.Context, state *forwardState, wsState *wsSessionState, msgType websocket.MessageType, payload []byte) {
 	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 		return
 	}
-	if _, ok := protocol.PeekTopLevelStringFold(payload, "type", "response.created", "response.completed", "error"); !ok {
+	matchedType, ok := protocol.PeekTopLevelStringFold(payload, "type", wsObservedUpstreamTypes[:]...)
+	if !ok {
 		return
 	}
 	var evt wsUpstreamEvent
 	if json.Unmarshal(payload, &evt) != nil {
 		return
 	}
-	switch strings.ToLower(strings.TrimSpace(evt.Type)) {
-	case "response.created", "response.completed":
-		if evt.Response != nil && wsState != nil {
-			if id := strings.TrimSpace(evt.Response.ID); id != "" {
-				wsState.setLastResponseID(id)
-			}
+	eventType := strings.ToLower(wsRawJSONString(evt.Type))
+	if eventType == "" {
+		eventType = matchedType
+	}
+	var resp wsUpstreamResponse
+	var respPtr *wsUpstreamResponse
+	if trimmed := bytes.TrimSpace(evt.Response); len(trimmed) > 0 && trimmed[0] == '{' {
+		if json.Unmarshal(trimmed, &resp) == nil {
+			respPtr = &resp
 		}
-	case "error":
-		isAuthErr := evt.Status == http.StatusUnauthorized
-		if evt.Error != nil {
-			code := strings.ToLower(strings.TrimSpace(evt.Error.Code))
-			errType := strings.ToLower(strings.TrimSpace(evt.Error.Type))
-			if code == "authentication_error" || code == "invalid_api_key" || errType == "authentication_error" {
-				isAuthErr = true
-			}
+	}
+	if wsState != nil {
+		if id := extractWSUpstreamResponseID(eventType, &evt, respPtr); id != "" {
+			wsState.setLastResponseID(id)
 		}
+	}
+	if eventType == "error" || eventType == "response.failed" {
+		isAuthErr := isWSRawUnauthorized(evt.Status) ||
+			isWSRawUnauthorized(evt.StatusCode) ||
+			isWSAuthErrorDetail(evt.Error) ||
+			(respPtr != nil && isWSAuthErrorDetail(respPtr.Error))
 		if isAuthErr {
 			s.revokeCredential(ctx, state)
 		}
