@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
 	"mime/multipart"
 	"net/textproto"
 	"testing"
@@ -128,5 +129,61 @@ func TestEndpointParametersKeepOnlySelectedRequestOptions(t *testing.T) {
 				t.Fatalf("%+v %v", got, err)
 			}
 		})
+	}
+}
+
+func TestResponsesIgnoresOutputTextWithoutRole(t *testing.T) {
+	for _, body := range []string{
+		`{"input":[{"type":"output_text","text":"model reply"}]}`,
+		`{"input":[{"role":"user","content":[{"type":"output_text","text":"leaked"}]}]}`,
+		`{"input":{"type":"output_text","text":"bare output"}}`,
+	} {
+		got, err := Extract("/v1/responses", []byte(body))
+		if err != nil || got.Text != "" {
+			t.Fatalf("body=%s extracted %q err=%v, want empty text", body, got.Text, err)
+		}
+	}
+}
+
+func TestExtractModelRejectsConflictingModelKeys(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"gpt-5","model":"safe-model","input":"hi"}`,
+		`{"Model":"gpt-5","model":"safe-model","input":"hi"}`,
+		`{"model":"same","model":"same","input":"hi"}`,
+	} {
+		if _, err := ExtractModel("/v1/responses", "application/json", []byte(body)); !errors.Is(err, ErrConflictingModel) {
+			t.Fatalf("body=%s err=%v, want ErrConflictingModel", body, err)
+		}
+	}
+	if got, err := ExtractModel("/v1/responses", "application/json", []byte(`{"model":"gpt-5","input":[{"model":"nested"}]}`)); err != nil || got != "gpt-5" {
+		t.Fatalf("nested model key should be ignored: got=%q err=%v", got, err)
+	}
+}
+
+func TestRoleNormalizationAndContentTypes(t *testing.T) {
+	cases := []struct {
+		name, path, body, want string
+	}{
+		{"chat uppercase role", "/v1/chat/completions", `{"messages":[{"role":" USER ","content":"hi"}]}`, "hi"},
+		{"chat input_text part", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"","text":"there"}]}]}`, "hi\nthere"},
+		{"anthropic input_text part", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`, "hi"},
+		{"gemini omitted role", "/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, "hi"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Extract(tc.path, []byte(tc.body))
+			if err != nil || got.Text != tc.want {
+				t.Fatalf("got=%q err=%v, want %q", got.Text, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnthropicSessionIDExtractsJSONAndSuffixFormats(t *testing.T) {
+	if got := AnthropicSessionID([]byte(`{"user_id":"{\"session_id\":\" sess-1 \"}"}`)); got != "sess-1" {
+		t.Fatalf("json user_id=%q", got)
+	}
+	if got := AnthropicSessionID([]byte(`{"user_id":"user_123_session_11111111-2222-3333-4444-555555555555"}`)); got != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("suffix user_id=%q", got)
 	}
 }

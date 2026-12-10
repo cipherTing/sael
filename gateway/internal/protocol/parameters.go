@@ -107,7 +107,8 @@ func extractParameters(path string, body []byte) Parameters {
 
 var claudeSession = regexp.MustCompile(`_session_([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$`)
 
-func anthropicSession(raw json.RawMessage) string {
+// AnthropicSessionID extracts the session identifier from Anthropic request metadata.
+func AnthropicSessionID(raw json.RawMessage) string {
 	var metadata struct {
 		UserID string `json:"user_id"`
 	}

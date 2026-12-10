@@ -117,7 +117,7 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 			out.Text, out.HasNonText = lastResponsesInput(root.Input)
 		}
 	case "/v1/messages":
-		out.SessionID = anthropicSession(root.Metadata)
+		out.SessionID = AnthropicSessionID(root.Metadata)
 		out.Text, out.HasNonText = lastAnthropicUserMessage(root.Messages)
 	case "/v1/images/generations":
 		out.Text = strings.TrimSpace(root.Prompt)
@@ -158,9 +158,11 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 		}
 		name := part.FormName()
 		if (name != "model" && name != "prompt" && name != "stream" && name != "size" && name != "quality" && name != "n" && name != "output_format") || part.FileName() != "" {
+			_ = part.Close()
 			continue
 		}
 		data, readErr := io.ReadAll(part)
+		_ = part.Close()
 		value := string(data)
 		if readErr != nil {
 			continue
@@ -210,7 +212,7 @@ func lastMessage(raw json.RawMessage, textType string) (string, bool) {
 		return "", false
 	}
 	last := messages[len(messages)-1]
-	if last.Role != "user" {
+	if !strings.EqualFold(strings.TrimSpace(last.Role), "user") {
 		return "", false
 	}
 	return messageContent(last.Content, textType)
@@ -264,11 +266,11 @@ func responsesItemContent(raw json.RawMessage) (string, bool) {
 		nonText = nonText || hasNonText
 	}
 	typ := strings.ToLower(strings.TrimSpace(item.Type))
-	if typ == "input_text" || typ == "text" || strings.TrimSpace(item.Text) != "" {
+	if typ == "" || typ == "input_text" || typ == "text" {
 		if text := strings.TrimSpace(item.Text); text != "" {
 			texts = append(texts, text)
 		}
-	} else if typ != "" && typ != "message" {
+	} else if typ != "message" {
 		switch typ {
 		case "input_image", "image", "input_file", "file", "input_audio", "audio":
 			// A user input item carrying an image, file, or audio is a legitimate
@@ -279,9 +281,7 @@ func responsesItemContent(raw json.RawMessage) (string, bool) {
 			// earlier user prompt.
 			return "", false
 		default:
-			if len(item.Content) == 0 && strings.TrimSpace(item.Text) == "" {
-				return "", false
-			}
+			return "", false
 		}
 	}
 	return strings.Join(texts, "\n"), nonText
@@ -324,7 +324,7 @@ func responsesContent(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	typ := strings.ToLower(strings.TrimSpace(part.Type))
-	if typ == "input_text" || typ == "text" || strings.TrimSpace(part.Text) != "" {
+	if typ == "" || typ == "input_text" || typ == "text" {
 		return strings.TrimSpace(part.Text), false
 	}
 	if typ == "message" && len(part.Content) > 0 {
@@ -376,7 +376,8 @@ func messageContent(raw json.RawMessage, textType string) (string, bool) {
 	texts := make([]string, 0, len(parts))
 	nonText := false
 	for _, part := range parts {
-		if part.Type == textType {
+		partType := strings.ToLower(strings.TrimSpace(part.Type))
+		if partType == textType || partType == "" || partType == "input_text" {
 			if text := strings.TrimSpace(part.Text); text != "" {
 				texts = append(texts, text)
 			}
@@ -396,7 +397,8 @@ func lastGeminiContent(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	last := contents[len(contents)-1]
-	if last.Role != "user" {
+	role := strings.ToLower(strings.TrimSpace(last.Role))
+	if role != "" && role != "user" {
 		return "", false
 	}
 	texts := make([]string, 0, len(last.Parts))
