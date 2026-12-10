@@ -13,9 +13,18 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
 const maxTranscriptLookupKeys = 256
+
+// SessionBlockLengthStore indexes frozen transcript item lengths per scope so
+// long conversations query only the lengths with active freezes.
+type SessionBlockLengthStore interface {
+	PutSessionBlockLengths(ctx context.Context, scope string, lengths []int, until time.Time) error
+	SessionBlockLengths(ctx context.Context, scope string, now time.Time) ([]int, error)
+}
 
 var (
 	sessionUserAgentProductPattern = regexp.MustCompile(`([A-Za-z0-9._-]+)/[A-Za-z0-9._-]+`)
@@ -28,13 +37,17 @@ type transcriptPlan struct {
 	preLatest       string
 	scope           string
 	lookupTruncated bool
+	exactLen        int
+	preLatestLen    int
 }
 
 type sessionBlockPlan struct {
 	sessionID  string
 	explicit   string
+	extraKeys  []string
 	transcript transcriptPlan
 	derive     func() transcriptPlan
+	keysAt     func([]int) []string
 }
 
 func hashSessionKey(credential, session string) string {
@@ -85,6 +98,9 @@ func sessionPlanForRequest(r *http.Request, credential, clientIP string, body []
 		transcript.scope = plan.transcript.scope
 		return transcript
 	})
+	plan.keysAt = func(lengths []int) []string {
+		return transcriptKeysAt(credential, protocolName, body, lengths)
+	}
 	return plan
 }
 
@@ -95,19 +111,47 @@ func (p sessionBlockPlan) history() transcriptPlan {
 	return p.transcript
 }
 
-func transcriptBlockPlan(credential, protocolName string, body []byte) transcriptPlan {
+func decodeTranscriptInput(protocolName string, body []byte) (json.RawMessage, bool, []json.RawMessage, bool) {
 	root, ok := decodeObject(body)
-	if !ok || strings.TrimSpace(credential) == "" {
-		return transcriptPlan{}
+	if !ok {
+		return nil, false, nil, false
 	}
-	seed := "sael-transcript:v1|credential=" + strings.TrimSpace(credential) + "|protocol=" + protocolName
-	if instructions, ok := root["instructions"]; ok {
+	sequence, ok := transcriptSequence(protocolName, root)
+	if !ok || len(sequence) == 0 {
+		return nil, false, nil, false
+	}
+	instructions, hasInstructions := root["instructions"]
+	return instructions, hasInstructions, sequence, true
+}
+
+func transcriptSeed(credential, protocolName string, instructions json.RawMessage, hasInstructions bool) (string, bool) {
+	credential = strings.TrimSpace(credential)
+	if credential == "" {
+		return "", false
+	}
+	seed := "sael-transcript:v1|credential=" + credential + "|protocol=" + protocolName
+	if hasInstructions && len(instructions) > 0 {
 		var text *string
 		if json.Unmarshal(instructions, &text) != nil || text == nil || strings.TrimSpace(*text) != "" {
 			seed += "|instructions=" + canonicalJSON(instructions)
 		}
 	}
-	sequence, ok := transcriptSequence(protocolName, root)
+	return seed, true
+}
+
+func transcriptBlockPlan(credential, protocolName string, body []byte) transcriptPlan {
+	if strings.TrimSpace(credential) == "" {
+		return transcriptPlan{}
+	}
+	instructions, hasInstructions, sequence, ok := decodeTranscriptInput(protocolName, body)
+	if !ok {
+		return transcriptPlan{}
+	}
+	return transcriptBlockPlanFromSequence(credential, protocolName, instructions, hasInstructions, sequence)
+}
+
+func transcriptBlockPlanFromSequence(credential, protocolName string, instructions json.RawMessage, hasInstructions bool, sequence []json.RawMessage) transcriptPlan {
+	seed, ok := transcriptSeed(credential, protocolName, instructions, hasInstructions)
 	if !ok || len(sequence) == 0 {
 		return transcriptPlan{}
 	}
@@ -116,6 +160,7 @@ func transcriptBlockPlan(credential, protocolName string, body []byte) transcrip
 	plan := transcriptPlan{keys: make([]string, 0, minInt(len(sequence), maxTranscriptLookupKeys))}
 	hasModelItem := false
 	last := ""
+	itemLen := 0
 	for _, item := range sequence {
 		canonical := canonicalJSON(item)
 		if strings.TrimSpace(canonical) == "" {
@@ -123,9 +168,11 @@ func transcriptBlockPlan(credential, protocolName string, body []byte) transcrip
 		}
 		if startsUserTurn(item) && hasModelItem && last != "" {
 			plan.preLatest = last
+			plan.preLatestLen = itemLen
 		}
 		_, _ = h.Write([]byte("|item=" + canonical))
 		last = hex.EncodeToString(h.Sum(nil))
+		itemLen++
 		if len(plan.keys) < maxTranscriptLookupKeys {
 			plan.keys = append(plan.keys, last)
 		} else {
@@ -137,10 +184,65 @@ func transcriptBlockPlan(credential, protocolName string, body []byte) transcrip
 			hasModelItem = true
 		}
 	}
-	if len(plan.keys) > 0 {
-		plan.exact = plan.keys[len(plan.keys)-1]
+	if itemLen > 0 {
+		plan.exact = last
+		plan.exactLen = itemLen
 	}
 	return plan
+}
+
+func transcriptKeysAt(credential, protocolName string, body []byte, lengths []int) []string {
+	if len(lengths) == 0 || strings.TrimSpace(credential) == "" {
+		return nil
+	}
+	instructions, hasInstructions, sequence, ok := decodeTranscriptInput(protocolName, body)
+	if !ok {
+		return nil
+	}
+	return transcriptKeysAtFromSequence(credential, protocolName, instructions, hasInstructions, sequence, lengths)
+}
+
+func transcriptKeysAtFromSequence(credential, protocolName string, instructions json.RawMessage, hasInstructions bool, sequence []json.RawMessage, lengths []int) []string {
+	if len(lengths) == 0 || len(sequence) == 0 {
+		return nil
+	}
+	targets := make([]int, 0, len(lengths))
+	for _, length := range lengths {
+		if length > 0 {
+			targets = append(targets, length)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.Sort(targets)
+	targets = slices.Compact(targets)
+	seed, ok := transcriptSeed(credential, protocolName, instructions, hasInstructions)
+	if !ok {
+		return nil
+	}
+	maxLength := targets[len(targets)-1]
+	h := sha256.New()
+	_, _ = h.Write([]byte(seed))
+	keys := make([]string, 0, minInt(len(targets), len(sequence)))
+	targetIdx := 0
+	itemLen := 0
+	for _, item := range sequence {
+		canonical := canonicalJSON(item)
+		if strings.TrimSpace(canonical) == "" {
+			continue
+		}
+		_, _ = h.Write([]byte("|item=" + canonical))
+		itemLen++
+		if itemLen == targets[targetIdx] {
+			keys = append(keys, hex.EncodeToString(h.Sum(nil)))
+			targetIdx++
+			if targetIdx >= len(targets) || itemLen >= maxLength {
+				break
+			}
+		}
+	}
+	return keys
 }
 
 func transcriptSequence(protocolName string, root map[string]json.RawMessage) ([]json.RawMessage, bool) {
@@ -192,17 +294,7 @@ func bodySessionID(protocolName string, body []byte) string {
 	}
 	if protocolName == "anthropic" {
 		if raw, ok := root["metadata"]; ok {
-			var metadata struct {
-				UserID string `json:"user_id"`
-			}
-			if json.Unmarshal(raw, &metadata) == nil {
-				var identity struct {
-					SessionID string `json:"session_id"`
-				}
-				if json.Unmarshal([]byte(metadata.UserID), &identity) == nil {
-					return sanitizeSessionID(identity.SessionID)
-				}
-			}
+			return sanitizeSessionID(protocol.AnthropicSessionID(raw))
 		}
 	}
 	return ""
@@ -312,8 +404,18 @@ func sanitizeSessionID(raw string) string {
 func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key, source string) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	now := time.Now().UTC()
+	explicitKeys := make([]string, 0, 1+len(plan.extraKeys))
 	if plan.explicit != "" {
-		key, err := s.Store.FindSessionBlock(ctx, []string{plan.explicit}, time.Now().UTC())
+		explicitKeys = append(explicitKeys, plan.explicit)
+	}
+	for _, extra := range plan.extraKeys {
+		if extra != "" && !slices.Contains(explicitKeys, extra) {
+			explicitKeys = append(explicitKeys, extra)
+		}
+	}
+	if len(explicitKeys) > 0 {
+		key, err := s.Store.FindSessionBlock(ctx, explicitKeys, now)
 		if err != nil {
 			slog.Warn("explicit session freeze lookup failed", "error", err)
 			return "", ""
@@ -325,7 +427,7 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	if plan.transcript.scope == "" {
 		return "", ""
 	}
-	active, err := s.Store.SessionBlockActive(ctx, plan.transcript.scope, time.Now().UTC())
+	active, err := s.Store.SessionBlockActive(ctx, plan.transcript.scope, now)
 	if err != nil {
 		slog.Warn("session freeze scope lookup failed", "error", err)
 		return "", ""
@@ -333,11 +435,29 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	if !active {
 		return "", ""
 	}
-	transcript := plan.history()
-	if transcript.lookupTruncated {
-		return "transcript_lookup_limit_exceeded", "history"
+	var candidates []string
+	if lengthStore, ok := s.Store.(SessionBlockLengthStore); ok && plan.keysAt != nil {
+		lengths, err := lengthStore.SessionBlockLengths(ctx, plan.transcript.scope, now)
+		if err != nil {
+			slog.Warn("session freeze length lookup failed", "error", err)
+			return "", ""
+		}
+		if len(lengths) > 0 {
+			candidates = plan.keysAt(lengths)
+			if len(candidates) == 0 {
+				return "", ""
+			}
+		} else {
+			candidates = plan.history().keys
+		}
+	} else {
+		transcript := plan.history()
+		if transcript.lookupTruncated {
+			return "transcript_lookup_limit_exceeded", "history"
+		}
+		candidates = transcript.keys
 	}
-	key, err = s.Store.FindSessionBlock(ctx, transcript.keys, time.Now().UTC())
+	key, err = s.Store.FindSessionBlock(ctx, candidates, now)
 	if err != nil {
 		slog.Warn("session freeze batch lookup failed", "error", err)
 		return "", ""
@@ -353,9 +473,14 @@ func (s *Server) rememberSessionBlock(ctx context.Context, plan sessionBlockPlan
 		return
 	}
 	transcript := plan.history()
-	keys := make([]string, 0, 4)
+	keys := make([]string, 0, 4+len(plan.extraKeys))
 	if plan.explicit != "" {
 		keys = append(keys, plan.explicit)
+	}
+	for _, extra := range plan.extraKeys {
+		if extra != "" && !slices.Contains(keys, extra) {
+			keys = append(keys, extra)
+		}
 	}
 	if transcript.exact != "" {
 		keys = append(keys, transcript.exact)
@@ -363,27 +488,47 @@ func (s *Server) rememberSessionBlock(ctx context.Context, plan sessionBlockPlan
 	if transcript.preLatest != "" && transcript.preLatest != transcript.exact {
 		keys = append(keys, transcript.preLatest)
 	}
+	until := time.Now().UTC().Add(ttl)
 	// Write the scope marker only after all exact keys succeed. A scope without
 	// its exact blocks could turn a storage failure into a broad overflow block.
 	scope := transcript.scope
 	writeFailed := false
 	for _, key := range keys {
-		if key == "" || ttl <= 0 {
+		if key == "" {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		if err := s.Store.PutSessionBlock(ctx, key, time.Now().UTC().Add(ttl)); err != nil {
+		if err := s.Store.PutSessionBlock(ctx, key, until); err != nil {
 			slog.Warn("session freeze write failed", "error", err)
 			writeFailed = true
 		}
 		cancel()
 	}
 	if scope != "" && transcript.exact != "" && !writeFailed {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		if err := s.Store.PutSessionBlock(ctx, scope, time.Now().UTC().Add(ttl)); err != nil {
-			slog.Warn("session freeze scope write failed", "error", err)
+		if lengthStore, ok := s.Store.(SessionBlockLengthStore); ok {
+			var lengths []int
+			if transcript.exactLen > 0 {
+				lengths = append(lengths, transcript.exactLen)
+			}
+			if transcript.preLatestLen > 0 && transcript.preLatestLen != transcript.exactLen {
+				lengths = append(lengths, transcript.preLatestLen)
+			}
+			if len(lengths) > 0 {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				if err := lengthStore.PutSessionBlockLengths(ctx, scope, lengths, until); err != nil {
+					slog.Warn("session freeze lengths write failed", "error", err)
+					writeFailed = true
+				}
+				cancel()
+			}
 		}
-		cancel()
+		if !writeFailed {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if err := s.Store.PutSessionBlock(ctx, scope, until); err != nil {
+				slog.Warn("session freeze scope write failed", "error", err)
+			}
+			cancel()
+		}
 	}
 }
 

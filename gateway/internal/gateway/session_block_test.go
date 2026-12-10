@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -147,8 +149,8 @@ func TestTranscriptLookupIsBoundedAt256Keys(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := transcriptBlockPlan("credential-a", "openai_chat", body)
-	if len(plan.keys) != maxTranscriptLookupKeys || !plan.lookupTruncated {
-		t.Fatalf("lookup was not bounded: len=%d truncated=%v", len(plan.keys), plan.lookupTruncated)
+	if len(plan.keys) != maxTranscriptLookupKeys || !plan.lookupTruncated || plan.exactLen != maxTranscriptLookupKeys+10 {
+		t.Fatalf("lookup was not bounded: len=%d truncated=%v exactLen=%d", len(plan.keys), plan.lookupTruncated, plan.exactLen)
 	}
 }
 
@@ -205,4 +207,144 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+type lengthSessionStore struct {
+	*batchSessionStore
+	lengths    map[string]map[int]time.Time
+	lengthsErr error
+}
+
+var _ SessionBlockLengthStore = (*lengthSessionStore)(nil)
+
+func (s *lengthSessionStore) PutSessionBlockLengths(_ context.Context, scope string, lengths []int, until time.Time) error {
+	if s.lengthsErr != nil {
+		return s.lengthsErr
+	}
+	if s.lengths == nil {
+		s.lengths = map[string]map[int]time.Time{}
+	}
+	if s.lengths[scope] == nil {
+		s.lengths[scope] = map[int]time.Time{}
+	}
+	for _, l := range lengths {
+		if l > 0 && until.After(s.lengths[scope][l]) {
+			s.lengths[scope][l] = until
+		}
+	}
+	return nil
+}
+
+func (s *lengthSessionStore) SessionBlockLengths(_ context.Context, scope string, now time.Time) ([]int, error) {
+	if s.lengthsErr != nil {
+		return nil, s.lengthsErr
+	}
+	entries := s.lengths[scope]
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]int, 0, len(entries))
+	for l, until := range entries {
+		if until.After(now) {
+			out = append(out, l)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func testChatBody(prefix string, prefixCount, totalCount int) []byte {
+	messages := make([]map[string]string, totalCount)
+	for i := range messages {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		tag := prefix
+		if i >= prefixCount {
+			tag = prefix + "-cont"
+		}
+		messages[i] = map[string]string{"role": role, "content": tag + "-" + strconv.Itoa(i)}
+	}
+	body, err := json.Marshal(map[string]any{"messages": messages})
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
+func TestLongConversationDoesNotFalseBlockWhenLengthIndexed(t *testing.T) {
+	store := &lengthSessionStore{batchSessionStore: &batchSessionStore{testStore: &testStore{blocked: map[string]time.Time{}}}}
+	s := New(store, nil, "secret")
+	defer s.Close()
+
+	ctx := context.Background()
+	r := httptest.NewRequest("POST", "/v1/chat/completions", http.NoBody)
+	conv3 := testChatBody("frozen-3", 3, 3)
+	conv270 := testChatBody("frozen-270", 270, 270)
+	s.rememberSessionBlock(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", conv3, "openai_chat"), time.Hour)
+	s.rememberSessionBlock(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", conv270, "openai_chat"), time.Hour)
+
+	unrelated := testChatBody("unrelated", 300, 300)
+	if key, source := s.sessionBlocked(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", unrelated, "openai_chat")); key != "" || source != "" {
+		t.Fatalf("unrelated 300-item conversation falsely blocked: key=%q source=%q", key, source)
+	}
+
+	cont3 := testChatBody("frozen-3", 3, 300)
+	if key, source := s.sessionBlocked(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", cont3, "openai_chat")); key == "" || source != "history" || key == "transcript_lookup_limit_exceeded" {
+		t.Fatalf("300-item continuation of 3-item freeze not blocked via history: key=%q source=%q", key, source)
+	}
+
+	store.queries = nil
+	cont270 := testChatBody("frozen-270", 270, 300)
+	key, source := s.sessionBlocked(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", cont270, "openai_chat"))
+	if key == "" || source != "history" || key == "transcript_lookup_limit_exceeded" {
+		t.Fatalf("300-item continuation of 270-item freeze not blocked via history: key=%q source=%q", key, source)
+	}
+	if len(store.queries) != 1 || len(store.queries[0]) == 0 || len(store.queries[0]) > 4 {
+		t.Fatalf("expected single indexed lookup with <= 4 keys, got queries=%v", store.queries)
+	}
+	// Legacy v1 fallback: when a length-indexed store has an active scope with no recorded lengths,
+	// a >256-item conversation falls back to bounded keys without returning transcript_lookup_limit_exceeded.
+	legacyStore := &lengthSessionStore{
+		batchSessionStore: &batchSessionStore{testStore: &testStore{blocked: map[string]time.Time{"legacy-scope": time.Now().Add(time.Hour)}}},
+	}
+	legacySrv := New(legacyStore, nil, "secret")
+	defer legacySrv.Close()
+	rLegacy := httptest.NewRequest("POST", "/v1/chat/completions", http.NoBody)
+	legacyPlan := sessionPlanForRequest(rLegacy, "credential-a", "192.0.2.1", unrelated, "openai_chat")
+	legacyPlan.transcript.scope = "legacy-scope"
+	if key, source := legacySrv.sessionBlocked(ctx, legacyPlan); key != "" || source != "" {
+		t.Fatalf("legacy empty-lengths fallback falsely blocked: key=%q source=%q", key, source)
+	}
+}
+
+func TestTranscriptKeysAtHandlesUnsortedDuplicatesAndMatchesExact(t *testing.T) {
+	body := testChatBody("seq", 5, 5)
+	plan := transcriptBlockPlan("credential-a", "openai_chat", body)
+	keys := transcriptKeysAt("credential-a", "openai_chat", body, []int{5, 0, -1, 3, 5, 3, 99})
+	if len(keys) != 2 || keys[0] != plan.keys[2] || keys[1] != plan.exact {
+		t.Fatalf("unexpected keys=%v want [%q, %q]", keys, plan.keys[2], plan.exact)
+	}
+}
+
+func TestExtraSessionKeysMatchAndPersist(t *testing.T) {
+	store := &batchSessionStore{testStore: &testStore{blocked: map[string]time.Time{}}}
+	s := New(store, nil, "secret")
+	defer s.Close()
+
+	ctx := context.Background()
+	s.rememberSessionBlock(ctx, sessionBlockPlan{extraKeys: []string{"resp-key-1"}}, time.Hour)
+
+	key, source := s.sessionBlocked(ctx, sessionBlockPlan{extraKeys: []string{"resp-key-1"}})
+	if key != "resp-key-1" || source != "explicit" {
+		t.Fatalf("got key=%q source=%q, want resp-key-1/explicit", key, source)
+	}
+}
+
+func TestBodySessionIDExtractsAnthropicSuffixSessionAndSanitizes(t *testing.T) {
+	body := []byte(`{"metadata":{"user_id":"user_abc_session_11111111-2222-3333-4444-555555555555"}}`)
+	if got := bodySessionID("anthropic", body); got != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("got=%q", got)
+	}
 }
