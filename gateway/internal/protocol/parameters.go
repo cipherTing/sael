@@ -29,50 +29,62 @@ type Parameters struct {
 	ImageOutputFormat   string   `json:"image_output_format,omitempty"`
 }
 
+func rawField(root map[string]json.RawMessage, name string) json.RawMessage {
+	if v, ok := root[name]; ok {
+		return v
+	}
+	for k, v := range root {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return nil
+}
+
 func extractParameters(path string, body []byte) Parameters {
 	var root map[string]json.RawMessage
 	_ = json.Unmarshal(body, &root)
 	var p Parameters
 	// Decode each optional field separately: logging must not reject an otherwise forwardable body.
-	_ = json.Unmarshal(root["service_tier"], &p.ServiceTier)
-	p.Temperature = optionalNumber[float64](root["temperature"])
-	p.TopP = optionalNumber[float64](root["top_p"])
+	_ = json.Unmarshal(rawField(root, "service_tier"), &p.ServiceTier)
+	p.Temperature = optionalNumber[float64](rawField(root, "temperature"))
+	p.TopP = optionalNumber[float64](rawField(root, "top_p"))
 	var tools []json.RawMessage
-	_ = json.Unmarshal(root["tools"], &tools)
+	_ = json.Unmarshal(rawField(root, "tools"), &tools)
 	p.ToolCount = len(tools)
-	_ = json.Unmarshal(root["tool_choice"], &p.ToolChoice)
+	_ = json.Unmarshal(rawField(root, "tool_choice"), &p.ToolChoice)
 	if p.ToolChoice == "" {
 		var choice struct {
 			Type string `json:"type"`
 		}
-		_ = json.Unmarshal(root["tool_choice"], &choice)
+		_ = json.Unmarshal(rawField(root, "tool_choice"), &choice)
 		p.ToolChoice = choice.Type
 	}
 	switch path {
 	case "/v1/chat/completions":
-		_ = json.Unmarshal(root["reasoning_effort"], &p.ReasoningEffort)
-		p.MaxTokens = optionalNumber[int64](root["max_tokens"])
-		p.MaxCompletionTokens = optionalNumber[int64](root["max_completion_tokens"])
-		p.Seed = optionalNumber[int64](root["seed"])
+		_ = json.Unmarshal(rawField(root, "reasoning_effort"), &p.ReasoningEffort)
+		p.MaxTokens = optionalNumber[int64](rawField(root, "max_tokens"))
+		p.MaxCompletionTokens = optionalNumber[int64](rawField(root, "max_completion_tokens"))
+		p.Seed = optionalNumber[int64](rawField(root, "seed"))
 		var format struct {
 			Type string `json:"type"`
 		}
-		_ = json.Unmarshal(root["response_format"], &format)
+		_ = json.Unmarshal(rawField(root, "response_format"), &format)
 		p.ResponseFormat = format.Type
 	case "/v1/responses":
 		var reasoning struct {
 			Effort string `json:"effort"`
 		}
-		_ = json.Unmarshal(root["reasoning"], &reasoning)
+		_ = json.Unmarshal(rawField(root, "reasoning"), &reasoning)
 		p.ReasoningEffort = reasoning.Effort
-		p.MaxOutputTokens = optionalNumber[int64](root["max_output_tokens"])
-		_ = json.Unmarshal(root["previous_response_id"], &p.PreviousResponseID)
-		_ = json.Unmarshal(root["conversation"], &p.ConversationID)
+		p.MaxOutputTokens = optionalNumber[int64](rawField(root, "max_output_tokens"))
+		_ = json.Unmarshal(rawField(root, "previous_response_id"), &p.PreviousResponseID)
+		_ = json.Unmarshal(rawField(root, "conversation"), &p.ConversationID)
 		if p.ConversationID == "" {
 			var conv struct {
 				ID string `json:"id"`
 			}
-			_ = json.Unmarshal(root["conversation"], &conv)
+			_ = json.Unmarshal(rawField(root, "conversation"), &conv)
 			p.ConversationID = conv.ID
 		}
 		var text struct {
@@ -80,27 +92,27 @@ func extractParameters(path string, body []byte) Parameters {
 				Type string `json:"type"`
 			} `json:"format"`
 		}
-		_ = json.Unmarshal(root["text"], &text)
+		_ = json.Unmarshal(rawField(root, "text"), &text)
 		p.ResponseFormat = text.Format.Type
 	case "/v1/messages":
-		p.MaxTokens = optionalNumber[int64](root["max_tokens"])
+		p.MaxTokens = optionalNumber[int64](rawField(root, "max_tokens"))
 		var thinking struct {
 			Type   string          `json:"type"`
 			Budget json.RawMessage `json:"budget_tokens"`
 		}
-		_ = json.Unmarshal(root["thinking"], &thinking)
+		_ = json.Unmarshal(rawField(root, "thinking"), &thinking)
 		p.ThinkingType = thinking.Type
 		p.ThinkingBudget = optionalNumber[int64](thinking.Budget)
 		var output struct {
 			Effort string `json:"effort"`
 		}
-		_ = json.Unmarshal(root["output_config"], &output)
+		_ = json.Unmarshal(rawField(root, "output_config"), &output)
 		p.ReasoningEffort = output.Effort
 	case "/v1/images/generations", "/v1/images/edits":
-		_ = json.Unmarshal(root["size"], &p.ImageSize)
-		_ = json.Unmarshal(root["quality"], &p.ImageQuality)
-		p.ImageCount = optionalNumber[int64](root["n"])
-		_ = json.Unmarshal(root["output_format"], &p.ImageOutputFormat)
+		_ = json.Unmarshal(rawField(root, "size"), &p.ImageSize)
+		_ = json.Unmarshal(rawField(root, "quality"), &p.ImageQuality)
+		p.ImageCount = optionalNumber[int64](rawField(root, "n"))
+		_ = json.Unmarshal(rawField(root, "output_format"), &p.ImageOutputFormat)
 	}
 	return p
 }

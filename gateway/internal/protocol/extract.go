@@ -84,6 +84,22 @@ func Extract(path string, body []byte) (Request, error) {
 	return ExtractWithContentType(path, "application/json", body)
 }
 
+// guardedTopLevelKeys are checked for duplicate or case-conflicting JSON keys
+// so Go's case-insensitive last-key-wins decoding cannot disagree with upstream parsers.
+var guardedTopLevelKeys = []string{
+	"model",
+	"input",
+	"messages",
+	"prompt",
+	"contents",
+	"instructions",
+	"previous_response_id",
+	"conversation",
+	"conversation_id",
+	"prompt_cache_key",
+	"metadata",
+}
+
 // ExtractWithContentType extracts only text needed by the classifier. Multipart
 // image bytes are deliberately skipped; only the prompt field is retained.
 func ExtractWithContentType(path, contentType string, body []byte) (Request, error) {
@@ -99,13 +115,23 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 		Input    json.RawMessage `json:"input"`
 		Contents json.RawMessage `json:"contents"`
 	}
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/") && (path == "/v1/images/edits" || path == "/v1/images/variations") {
-		// Multipart image requests are parsed below; image bytes never enter the
-		// JSON decoder or classifier payload.
-	} else if err := json.Unmarshal(body, &root); err != nil {
-		return Request{}, err
+	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
+		(path == "/v1/images/edits" || path == "/v1/images/variations")
+	var params Parameters
+	if !isMultipartImages {
+		conflict, err := ConflictingTopLevelKeys(body, guardedTopLevelKeys...)
+		if err != nil {
+			return Request{}, err
+		}
+		if conflict != "" {
+			return Request{}, conflictingFieldError{field: conflict}
+		}
+		if err := json.Unmarshal(body, &root); err != nil {
+			return Request{}, err
+		}
+		params = extractParameters(path, body)
 	}
-	out := Request{Model: root.Model, Stream: root.Stream, Protocol: Name(path), Parameters: extractParameters(path, body)}
+	out := Request{Model: root.Model, Stream: root.Stream, Protocol: Name(path), Parameters: params}
 	switch path {
 	case "/v1/chat/completions":
 		out.Text, out.HasNonText = lastMessage(root.Messages, "text")
@@ -125,8 +151,11 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 	case "/v1/images/edits", "/v1/images/variations":
 		out.HasNonText = true
 		out.Text = strings.TrimSpace(root.Prompt)
-		if strings.HasPrefix(strings.ToLower(contentType), "multipart/") {
-			model, prompt, stream, parameters := multipartImageFields(contentType, body)
+		if isMultipartImages {
+			model, prompt, stream, parameters, err := multipartImageFields(contentType, body)
+			if err != nil {
+				return Request{}, err
+			}
 			if model != "" {
 				out.Model = model
 			}
@@ -145,16 +174,24 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 	return out, nil
 }
 
-func multipartImageFields(contentType string, body []byte) (model, prompt string, stream bool, options Parameters) {
+func multipartImageFields(contentType string, body []byte) (model, prompt string, stream bool, options Parameters, err error) {
 	mediaType, params, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
-		return "", "", false, options
+	if err != nil {
+		return "", "", false, options, err
+	}
+	if mediaType != "multipart/form-data" || params["boundary"] == "" {
+		return "", "", false, options, nil
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	seenModel := false
+	seenPrompt := false
 	for {
 		part, err := reader.NextPart()
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return "", "", false, options, err
 		}
 		name := part.FormName()
 		if (name != "model" && name != "prompt" && name != "stream" && name != "size" && name != "quality" && name != "n" && name != "output_format") || part.FileName() != "" {
@@ -169,8 +206,16 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 		}
 		switch name {
 		case "model":
+			if seenModel {
+				return "", "", false, options, ErrConflictingModel
+			}
+			seenModel = true
 			model = strings.TrimSpace(value)
 		case "prompt":
+			if seenPrompt {
+				return "", "", false, options, conflictingFieldError{field: "prompt"}
+			}
+			seenPrompt = true
 			prompt = strings.TrimSpace(value)
 		case "stream":
 			stream, _ = strconv.ParseBool(strings.TrimSpace(value))
@@ -186,7 +231,7 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 			options.ImageOutputFormat = strings.TrimSpace(value)
 		}
 	}
-	return model, prompt, stream, options
+	return model, prompt, stream, options, nil
 }
 
 func geminiModel(path string) string {

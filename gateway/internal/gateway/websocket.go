@@ -21,9 +21,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/coder/websocket"
+
 	"github.com/cipherTing/sael/gateway/internal/policy"
 	"github.com/cipherTing/sael/gateway/internal/protocol"
-	"github.com/coder/websocket"
 )
 
 const defaultWSReadLimit int64 = 64 << 20
@@ -158,7 +159,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	}
 
 	dialHeaders := make(http.Header)
-	copyHeadersFiltered(dialHeaders, r.Header, true, "Host", "Content-Length")
+	copyHeadersFiltered(dialHeaders, r.Header, true, "Host", "Content-Length", "Accept-Encoding")
 	proto := "http"
 	if r.TLS != nil {
 		proto = "https"
@@ -203,10 +204,10 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	rawMu.Lock()
 	upRaw := upstreamRawConn
 	rawMu.Unlock()
+	if resp != nil && resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			defer resp.Body.Close()
-		}
 		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 			if resp.StatusCode == http.StatusUnauthorized {
 				s.revokeCredential(r.Context(), state)
@@ -361,7 +362,6 @@ func (ws *wsSessionState) setLastResponseID(id string) {
 }
 
 type wsBlockError struct {
-	requestID   string
 	eventID     string
 	status      int
 	errType     string
@@ -385,7 +385,7 @@ type wsErrorBodyPayload struct {
 	Message string `json:"message"`
 }
 
-func writeWSBlock(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex, _ string, message string) error {
+func writeWSBlock(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex, message string) error {
 	return writeWSErrorFrame(ctx, conn, writeMu, "evt_sael_prompt_guard_blocked", http.StatusForbidden, "api_error", "prompt_guard_blocked", message)
 }
 
@@ -437,11 +437,37 @@ type wsRelay struct {
 	idleStart           time.Time
 	lastActivityNS      atomic.Int64
 	upstreamDone        chan struct{}
+	clientReadDone      chan struct{}
+	clientReadDoneOnce  sync.Once
 	clientEvents        chan wsClientEvent
 }
 
 func (r *wsRelay) markActivity() {
 	r.lastActivityNS.Store(int64(time.Since(r.idleStart)))
+}
+
+func (r *wsRelay) markClientReadDone() {
+	r.clientReadDoneOnce.Do(func() {
+		close(r.clientReadDone)
+	})
+}
+
+func (r *wsRelay) awaitClientNormalClose() bool {
+	if r.wsState.clientDraining.Load() {
+		return true
+	}
+	if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-r.clientReadDone:
+	case <-timer.C:
+	case <-r.relayCtx.Done():
+	case <-r.shutdownCtx.Done():
+	}
+	return r.wsState.clientDraining.Load()
 }
 
 // closePeers coordinates bounded close handshakes across both peers without deadlocking on stalled writes.
@@ -453,7 +479,7 @@ func (r *wsRelay) closePeers(code websocket.StatusCode, reason string, closeClie
 		writeAbortTimer := time.AfterFunc(200*time.Millisecond, r.upstreamWriteCancel)
 		writeCtx, writeCancel := context.WithTimeout(r.shutdownCtx, 2*time.Second)
 		if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
-			_ = writeWSBlock(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.requestID, blockErr.message)
+			_ = writeWSBlock(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.message)
 		} else {
 			_ = writeWSErrorFrame(writeCtx, r.clientConn, &r.wsState.clientWriteMu, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
 		}
@@ -501,21 +527,28 @@ func (r *wsRelay) runKeepalive() {
 				return
 			}
 			pingCtx, pingCancel := context.WithTimeout(r.relayCtx, pingTimeout)
-			errCh := make(chan error, 2)
-			expected := 1
-			go func() { errCh <- r.upstreamConn.Ping(pingCtx) }()
+			upErrCh := make(chan error, 1)
+			go func() { upErrCh <- r.upstreamConn.Ping(pingCtx) }()
+
+			var clientErrCh chan error
 			if !r.wsState.clientStopped.Load() {
-				expected = 2
-				go func() { errCh <- r.clientConn.Ping(pingCtx) }()
+				clientErrCh = make(chan error, 1)
+				go func() { clientErrCh <- r.clientConn.Ping(pingCtx) }()
 			}
-			var pingErr error
-			for range expected {
-				if err := <-errCh; err != nil && pingErr == nil {
-					pingErr = err
-				}
+
+			// Wait for both pings before canceling pingCtx so upstreamConn.Ping is
+			// never aborted mid-writeFrame while the client is draining.
+			upErr := <-upErrCh
+			var clientErr error
+			if clientErrCh != nil {
+				clientErr = <-clientErrCh
 			}
 			pingCancel()
-			if pingErr != nil {
+
+			if clientErr != nil && r.awaitClientNormalClose() {
+				return
+			}
+			if upErr != nil || clientErr != nil {
 				if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
 					return
 				}
@@ -581,8 +614,9 @@ func (r *wsRelay) pumpUpstream() {
 		r.markActivity()
 		r.server.observeWSUpstreamFrame(r.relayCtx, r.state, r.wsState, msgType, payload)
 		r.wsState.clientWriteMu.Lock()
+		stopped := r.wsState.clientStopped.Load()
 		draining := r.wsState.clientDraining.Load()
-		if r.wsState.clientStopped.Load() || r.relayCtx.Err() != nil {
+		if stopped || r.relayCtx.Err() != nil {
 			r.wsState.clientWriteMu.Unlock()
 			if draining && !r.wsState.tearingDown.Load() && r.relayCtx.Err() == nil && r.shutdownCtx.Err() == nil {
 				continue
@@ -592,7 +626,8 @@ func (r *wsRelay) pumpUpstream() {
 		err = r.clientConn.Write(r.upstreamWriteCtx, msgType, payload)
 		r.wsState.clientWriteMu.Unlock()
 		if err != nil {
-			if r.wsState.clientDraining.Load() && !r.wsState.tearingDown.Load() && r.relayCtx.Err() == nil && r.shutdownCtx.Err() == nil {
+			if (r.wsState.clientDraining.Load() || r.awaitClientNormalClose()) &&
+				!r.wsState.tearingDown.Load() && r.relayCtx.Err() == nil && r.shutdownCtx.Err() == nil {
 				continue
 			}
 			if r.wsState.tearingDown.CompareAndSwap(false, true) {
@@ -626,6 +661,7 @@ func (r *wsRelay) drainUpstreamOnNormalClose(ce websocket.CloseError) {
 }
 
 func (r *wsRelay) readClient() {
+	defer r.markClientReadDone()
 	for {
 		msgType, payload, err := r.clientConn.Read(r.relayCtx)
 		if err != nil {
@@ -638,6 +674,7 @@ func (r *wsRelay) readClient() {
 				// while any previously read turn finishes moderation before upstream drain.
 				r.wsState.clientDraining.Store(true)
 				r.wsState.clientStopped.Store(true)
+				r.markClientReadDone()
 				select {
 				case r.clientEvents <- wsClientEvent{closeCE: &ce}:
 				case <-r.relayCtx.Done():
@@ -645,6 +682,7 @@ func (r *wsRelay) readClient() {
 				return
 			}
 			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.markClientReadDone()
 				var code websocket.StatusCode
 				var reason string
 				if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
@@ -681,7 +719,7 @@ func (r *wsRelay) processClientFrames() {
 		}
 		forward := true
 		var blockErr *wsBlockError
-		if ev.msgType == websocket.MessageText {
+		if ev.msgType == websocket.MessageText || ev.msgType == websocket.MessageBinary {
 			if eventType, isObject := parseWSEventType(ev.payload); isObject && eventType == "session.update" {
 				if updateErr := updateWSSessionFromUpdate(r.wsState, ev.payload); updateErr != nil {
 					forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
@@ -765,6 +803,7 @@ func (s *Server) relayWebSocket(
 		turnCtx:             turnCtx,
 		idleStart:           time.Now(),
 		upstreamDone:        make(chan struct{}),
+		clientReadDone:      make(chan struct{}),
 		clientEvents:        make(chan wsClientEvent, 16),
 	}
 
@@ -896,6 +935,13 @@ func (s *Server) seedWSStateBestEffort(r *http.Request, credential string, paylo
 	if json.Unmarshal(payload, &root) != nil || root == nil {
 		return
 	}
+	if conflict, err := protocol.ConflictingTopLevelKeys(
+		payload,
+		"model", "previous_response_id", "instructions", "input",
+		"conversation", "conversation_id", "prompt_cache_key",
+	); err != nil || conflict != "" {
+		return
+	}
 	if rawModel, ok, err := lookupJSONField(payload, root, "model"); err == nil && ok {
 		var model string
 		if json.Unmarshal(rawModel, &model) == nil && model != "" {
@@ -978,12 +1024,11 @@ func (s *Server) handleWSSessionUpdateError(ctx context.Context, state *forwardS
 	}
 	s.observeIngress(ctx, count)
 	s.recordCount(count)
-	return false, wsInvalidRequestError(requestID, updateErr.Error())
+	return false, wsInvalidRequestError(updateErr.Error())
 }
 
-func wsInvalidRequestError(requestID, message string) *wsBlockError {
+func wsInvalidRequestError(message string) *wsBlockError {
 	return &wsBlockError{
-		requestID:   requestID,
 		eventID:     "evt_sael_invalid_request",
 		status:      http.StatusBadRequest,
 		errType:     "invalid_request_error",
@@ -1003,7 +1048,7 @@ func (s *Server) handleWSTurn(
 	msgType websocket.MessageType,
 	payload []byte,
 ) (forward bool, blockErr *wsBlockError) {
-	if msgType != websocket.MessageText {
+	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 		return true, nil
 	}
 	if r == nil {
@@ -1053,17 +1098,24 @@ func (s *Server) handleWSTurn(
 		count.Outcome = "invalid_json"
 		s.observeIngress(turnCtx, count)
 		s.recordCount(count)
-		return false, wsInvalidRequestError(requestID, msg)
+		return false, wsInvalidRequestError(msg)
 	}
 
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &root); err != nil || root == nil {
 		return invalidReq("invalid JSON request")
 	}
-	if conflict, err := protocol.ConflictingTopLevelKey(payload, "type"); err != nil {
+	conflict, err := protocol.ConflictingTopLevelKeys(
+		payload,
+		"type", "model", "input", "messages", "prompt", "contents",
+		"instructions", "previous_response_id", "conversation",
+		"conversation_id", "prompt_cache_key", "metadata",
+	)
+	if err != nil {
 		return invalidReq("invalid JSON request")
-	} else if conflict {
-		return invalidReq("conflicting type field")
+	}
+	if conflict != "" {
+		return invalidReq("conflicting " + conflict + " field")
 	}
 	for k, rawResp := range root {
 		if strings.EqualFold(k, "response") {
@@ -1094,11 +1146,15 @@ func (s *Server) handleWSTurn(
 		return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model)
 	}
 	if !slices.ContainsFunc(p.Scenes, applies) {
+		s.seedWSStateBestEffort(r, credential, payload, wsState)
 		return bypass("no_scene")
 	}
 
 	meta, err := protocol.ExtractWithContentType("/v1/responses", "application/json", payload)
 	if err != nil {
+		if errors.Is(err, protocol.ErrConflictingField) {
+			return invalidReq(err.Error())
+		}
 		return invalidReq("invalid JSON request")
 	}
 	if meta.Model == "" {
@@ -1146,7 +1202,7 @@ func (s *Server) handleWSTurn(
 		event.ErrorKind = "session_blocked"
 		s.writeEvent(turnCtx, event)
 		s.recordCount(count)
-		return false, wsPromptGuardBlockError(requestID, p.FormatBlockMessage(requestID, r.URL.Path, meta.Model))
+		return false, wsPromptGuardBlockError(p.FormatBlockMessage(requestID, r.URL.Path, meta.Model))
 	}
 
 	res := s.evaluateTurn(turnCtx, r, requestID, "application/json", int64(len(payload)), p, state, meta, count, blockPlan, applies)
@@ -1157,14 +1213,13 @@ func (s *Server) handleWSTurn(
 		if res.frozen && wsState != nil {
 			wsState.connFrozen.Store(true)
 		}
-		return false, wsPromptGuardBlockError(requestID, res.blockMessage)
+		return false, wsPromptGuardBlockError(res.blockMessage)
 	}
 	return true, nil
 }
 
-func wsPromptGuardBlockError(requestID, message string) *wsBlockError {
+func wsPromptGuardBlockError(message string) *wsBlockError {
 	return &wsBlockError{
-		requestID:   requestID,
 		eventID:     "evt_sael_prompt_guard_blocked",
 		status:      http.StatusForbidden,
 		errType:     "api_error",
@@ -1189,14 +1244,14 @@ type wsUpstreamEvent struct {
 }
 
 func (s *Server) observeWSUpstreamFrame(ctx context.Context, state *forwardState, wsState *wsSessionState, msgType websocket.MessageType, payload []byte) {
-	if msgType != websocket.MessageText {
+	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 		return
 	}
 	var evt wsUpstreamEvent
 	if json.Unmarshal(payload, &evt) != nil {
 		return
 	}
-	switch evt.Type {
+	switch strings.ToLower(strings.TrimSpace(evt.Type)) {
 	case "response.created", "response.completed":
 		if evt.Response != nil && wsState != nil {
 			if id := strings.TrimSpace(evt.Response.ID); id != "" {
@@ -1234,7 +1289,7 @@ func trimCloseReason(reason string) string {
 		return reason
 	}
 	trimmed := reason[:123]
-	for len(trimmed) > 0 && !utf8.ValidString(trimmed) {
+	for trimmed != "" && !utf8.ValidString(trimmed) {
 		trimmed = trimmed[:len(trimmed)-1]
 	}
 	return trimmed

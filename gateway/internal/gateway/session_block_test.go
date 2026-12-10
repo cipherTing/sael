@@ -389,8 +389,9 @@ func TestSessionPlanForWSFrameAccumulatesAndResetsOnNewChain(t *testing.T) {
 		t.Fatalf("turn 2 snapshotted history mutated after turn 3 reset: h2=%+v h1=%q", h2, h1.exact)
 	}
 	h3 := plan3.history()
-	if h3.exactLen != 1 || h3.exact == "" || h3.exact == h1.exact {
-		t.Fatalf("turn 3 history mismatch: h3=%+v h1=%+v", h3, h1)
+	wantTurn3 := transcriptBlockPlan("credential-a", "openai_responses", []byte(`{"instructions":"sys","input":[{"type":"input_text","text":"fresh"}]}`))
+	if h3.exactLen != 1 || h3.exact == "" || h3.exact == h1.exact || h3.exact != wantTurn3.exact {
+		t.Fatalf("turn 3 history mismatch: h3=%+v want=%+v h1=%+v", h3, wantTurn3, h1)
 	}
 
 	// Turn 4 replacing instructions resets instructions and updates exact key.
@@ -416,5 +417,52 @@ func TestSessionPlanForWSFrameAccumulatesAndResetsOnNewChain(t *testing.T) {
 	sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", bigItem, &byteBoundedState, "resp_bytes")
 	if len(byteBoundedState.items) != 1 || byteBoundedState.totalBytes > maxWSTranscriptBytes {
 		t.Fatalf("byteBoundedState exceeded 1 MiB bound: len=%d totalBytes=%d", len(byteBoundedState.items), byteBoundedState.totalBytes)
+	}
+}
+
+func TestTranscriptHashingCaseInsensitiveAndRejectsConflicts(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+
+	lower := transcriptBlockPlan("credential-a", "openai_responses", []byte(`{"instructions":"sys","input":"hello"}`))
+	upperInput := transcriptBlockPlan("credential-a", "openai_responses", []byte(`{"Instructions":"sys","Input":"hello"}`))
+	if lower.exact == "" || upperInput.exact != lower.exact {
+		t.Fatalf("case-variant Input/Instructions changed transcript hash: lower=%q upper=%q", lower.exact, upperInput.exact)
+	}
+
+	var wsState wsTranscriptState
+	wsPlan := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", []byte(`{"Instructions":"sys","Input":"hello"}`), &wsState, "")
+	if got := wsPlan.history().exact; got != lower.exact {
+		t.Fatalf("WS case-variant Input/Instructions hash=%q, want %q", got, lower.exact)
+	}
+
+	chatLower := transcriptBlockPlan("credential-a", "openai_chat", []byte(`{"messages":[{"role":"user","content":"hello"}]}`))
+	chatUpper := transcriptBlockPlan("credential-a", "openai_chat", []byte(`{"Messages":[{"role":"user","content":"hello"}]}`))
+	if chatLower.exact == "" || chatUpper.exact != chatLower.exact {
+		t.Fatalf("chat case-variant Messages hash=%q, want %q", chatUpper.exact, chatLower.exact)
+	}
+	if !startsUserTurn(json.RawMessage(`{"Role":"user","Content":"hello"}`)) {
+		t.Fatal("startsUserTurn missed case-variant Role/Content")
+	}
+	if !isModelGenerated(json.RawMessage(`{"Role":"assistant","Content":"hi"}`)) {
+		t.Fatal("isModelGenerated missed case-variant Role/Content")
+	}
+
+	// Conflicting instructions or input must not mutate existing WS transcript state or produce a transcript hash.
+	conflictState := wsTranscriptState{instructions: json.RawMessage(`"sys"`), hasInstructions: true, items: []json.RawMessage{json.RawMessage(`"kept"`)}}
+	for _, body := range []string{
+		`{"instructions":"evil","Instructions":"safe","input":"hello"}`,
+		`{"input":"evil","Input":"hello"}`,
+		`{"conversation":"a","Conversation":"b","input":"hello"}`,
+	} {
+		plan := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", []byte(body), &conflictState, "")
+		if plan.history().exact != "" || len(conflictState.items) != 1 || string(conflictState.instructions) != `"sys"` {
+			t.Fatalf("conflicting WS payload %s mutated state or hashed: plan=%+v state=%+v", body, plan.history(), conflictState)
+		}
+		if tp := transcriptBlockPlan("credential-a", "openai_responses", []byte(body)); tp.exact != "" {
+			t.Fatalf("conflicting transcriptBlockPlan(%s) should return empty plan, got %+v", body, tp)
+		}
+	}
+	if got := bodySessionID("openai_responses", []byte(`{"conversation":"a","Conversation":"b","input":"hello"}`)); got != "" {
+		t.Fatalf("conflicting bodySessionID returned %q, want empty", got)
 	}
 }

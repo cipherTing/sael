@@ -13,45 +13,83 @@ import (
 // ErrConflictingModel indicates duplicate or case-conflicting top-level model keys.
 var ErrConflictingModel = errors.New("conflicting model field")
 
-// ConflictingTopLevelKey reports whether a JSON object contains more than one
-// top-level key matching name (case-insensitively).
-func ConflictingTopLevelKey(body []byte, name string) (bool, error) {
+// ErrConflictingField indicates duplicate or case-conflicting top-level JSON keys.
+var ErrConflictingField = errors.New("conflicting JSON field")
+
+type conflictingFieldError struct {
+	field string
+}
+
+func (e conflictingFieldError) Error() string {
+	return "conflicting " + e.field + " field"
+}
+
+func (e conflictingFieldError) Is(target error) bool {
+	if target == ErrConflictingField {
+		return true
+	}
+	return target == ErrConflictingModel && strings.EqualFold(e.field, "model")
+}
+
+// ConflictingTopLevelKeys reports whether a JSON object contains more than one
+// top-level key matching any name in names (case-insensitively), returning
+// the canonical name from names of the first conflict found.
+func ConflictingTopLevelKeys(body []byte, names ...string) (string, error) {
+	if len(names) == 0 {
+		return "", nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err == io.EOF {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return false, nil
+		return "", nil
 	}
-	count := 0
+	var stackSeen [16]bool
+	var seen []bool
+	if len(names) <= len(stackSeen) {
+		seen = stackSeen[:len(names)]
+	} else {
+		seen = make([]bool, len(names))
+	}
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if d, ok := tok.(json.Delim); ok && d == '}' {
-			return false, nil
+			return "", nil
 		}
 		key, ok := tok.(string)
 		if !ok {
-			return false, nil
+			return "", nil
 		}
-		if strings.EqualFold(key, name) {
-			count++
-			if count > 1 {
-				return true, nil
+		for i, name := range names {
+			if strings.EqualFold(key, name) {
+				if seen[i] {
+					return name, nil
+				}
+				seen[i] = true
+				break
 			}
 		}
 		if err := skipJSONValue(dec); err != nil {
-			return false, err
+			return "", err
 		}
 	}
+}
+
+// ConflictingTopLevelKey reports whether a JSON object contains more than one
+// top-level key matching name (case-insensitively).
+func ConflictingTopLevelKey(body []byte, name string) (bool, error) {
+	conflict, err := ConflictingTopLevelKeys(body, name)
+	return conflict != "", err
 }
 
 func skipJSONValue(dec *json.Decoder) error {
@@ -88,30 +126,43 @@ func ExtractModel(path, contentType string, body []byte) (string, error) {
 			return "", err
 		}
 		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		var model string
+		seenModel := false
 		for {
 			part, err := reader.NextPart()
-			if err == io.EOF {
-				return "", nil
-			}
 			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return model, nil
+				}
 				return "", err
 			}
 			if part.FormName() == "model" && part.FileName() == "" {
+				if seenModel {
+					_ = part.Close()
+					return "", ErrConflictingModel
+				}
 				value, err := io.ReadAll(part)
 				_ = part.Close()
-				return strings.TrimSpace(string(value)), err
+				if err != nil {
+					return "", err
+				}
+				model = strings.TrimSpace(string(value))
+				seenModel = true
+				continue
 			}
 			_ = part.Close()
 		}
 	}
-	if conflict, err := ConflictingTopLevelKey(body, "model"); err != nil {
+	conflict, err := ConflictingTopLevelKey(body, "model")
+	if err != nil {
 		return "", err
-	} else if conflict {
+	}
+	if conflict {
 		return "", ErrConflictingModel
 	}
 	var value struct {
 		Model string `json:"model"`
 	}
-	err := json.Unmarshal(body, &value)
+	err = json.Unmarshal(body, &value)
 	return value.Model, err
 }

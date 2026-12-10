@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,9 +16,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cipherTing/sael/gateway/internal/policy"
 	"github.com/coder/websocket"
+
+	"github.com/cipherTing/sael/gateway/internal/policy"
 )
+
+func mustWSDial(ctx context.Context, t *testing.T, urlStr string, opts *websocket.DialOptions) *websocket.Conn {
+	t.Helper()
+	conn, resp, err := websocket.Dial(ctx, urlStr, opts)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial %s failed: err=%v resp=%v", urlStr, err, resp)
+	}
+	return conn
+}
 
 func wsURLForHTTP(base, path string) string {
 	u, err := url.Parse(base)
@@ -144,12 +159,9 @@ func TestWSUpgradeRoutingScopeStrictToV1Responses(t *testing.T) {
 		t.Run("passthrough"+path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, resp, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, path), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, path), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer trusted-secret"}},
 			})
-			if err != nil {
-				t.Fatalf("dial %s failed: err=%v resp=%v", path, err, resp)
-			}
 			defer conn.CloseNow()
 			if err := conn.Write(ctx, websocket.MessageText, []byte("hello:"+path)); err != nil {
 				t.Fatalf("write %s: %v", path, err)
@@ -342,6 +354,9 @@ func TestWSHandshake101LearnsColdKeyAndForwardsVerifiedHeaders(t *testing.T) {
 				HTTPHeader:   tc.incoming.Clone(),
 				Subprotocols: []string{"realtime", "other-proto"},
 			})
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			if err != nil {
 				t.Fatalf("dial failed: %v (resp=%v)", err, resp)
 			}
@@ -516,6 +531,52 @@ func TestWSHandshakeNon401AndRedirectPassthroughPreservesTrust(t *testing.T) {
 	}
 }
 
+func TestWSHandshakeStripsAcceptEncodingOnErrorPassthrough(t *testing.T) {
+	const upstreamErrJSON = `{"error":{"code":"bad_request","message":"compressed upstream error"}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, _ = gz.Write([]byte(upstreamErrJSON))
+		_ = gz.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer up.Close()
+
+	fp := CredentialFingerprint(up.URL, "gzip-key")
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{fp: true},
+	}
+	s := New(st, &testClassifier{}, "secret")
+	defer s.Close()
+	gw := httptest.NewServer(s)
+	defer gw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, resp, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":   {"Bearer gzip-key"},
+			"Accept-Encoding": {"gzip"},
+		},
+	})
+	if conn != nil {
+		conn.CloseNow()
+		t.Fatal("expected dial to fail on 400")
+	}
+	if err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 response, got err=%v resp=%v", err, resp)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil || string(body) != upstreamErrJSON {
+		t.Fatalf("expected uncompressed error body %q, got %q (err=%v)", upstreamErrJSON, string(body), readErr)
+	}
+}
+
 func TestWSLargeFrameExceeding32KiBPassesReadLimit(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -544,12 +605,9 @@ func TestWSLargeFrameExceeding32KiBPassesReadLimit(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"X-Api-Key": {"cold-api-key"}},
 	})
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 
@@ -615,7 +673,7 @@ func readCountTimeout(t *testing.T, ch <-chan Count) Count {
 	}
 }
 
-func assertWSBlockAndClose1008(t *testing.T, ctx context.Context, conn *websocket.Conn, checkMsg func(msg string)) {
+func assertWSBlockAndClose1008(ctx context.Context, t *testing.T, conn *websocket.Conn, checkMsg func(msg string)) {
 	t.Helper()
 	typ, data, err := conn.Read(ctx)
 	if err != nil {
@@ -684,12 +742,9 @@ func TestWSColdKeyBypassesTurn1AndReviewsTurn2(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer cold-ws-key"}},
 	})
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
 	defer conn.CloseNow()
 
 	// Turn 1: cold key bypasses moderation even for risky prompt.
@@ -708,7 +763,7 @@ func TestWSColdKeyBypassesTurn1AndReviewsTurn2(t *testing.T) {
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","input":"risky turn 2"}`)); err != nil {
 		t.Fatalf("write turn 2: %v", err)
 	}
-	assertWSBlockAndClose1008(t, ctx, conn, func(msg string) {
+	assertWSBlockAndClose1008(ctx, t, conn, func(msg string) {
 		if !strings.HasPrefix(msg, "Custom deny req=") || !strings.Contains(msg, "ep=/v1/responses model=gpt-5") {
 			t.Fatalf("unexpected custom block message: %q", msg)
 		}
@@ -773,12 +828,9 @@ func TestWSRevokedKeyMidConnectionReChecksTrustedKey(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer revokable-key"}},
 			})
-			if err != nil {
-				t.Fatalf("dial: %v", err)
-			}
 			defer conn.CloseNow()
 
 			// Turn 1: cold bypass.
@@ -862,6 +914,7 @@ func TestWSSessionUpdateModelInheritanceAndConflictingModel(t *testing.T) {
 		st := &securityTestStore{
 			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
 			keys:      map[string]bool{fp: true},
+			counted:   make(chan Count, 8),
 		}
 		s := New(st, c, "secret")
 		t.Cleanup(s.Close)
@@ -881,12 +934,9 @@ func TestWSSessionUpdateModelInheritanceAndConflictingModel(t *testing.T) {
 			_, st, c, gw, upstreamFrames, upMu := newModelScopedServer(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer trusted-key"}},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			defer conn.CloseNow()
 
 			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.update","session":{"model":"gpt-5","instructions":"sys"}}`)); err != nil {
@@ -902,7 +952,7 @@ func TestWSSessionUpdateModelInheritanceAndConflictingModel(t *testing.T) {
 			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.createMsg)); err != nil {
 				t.Fatal(err)
 			}
-			assertWSBlockAndClose1008(t, ctx, conn, nil)
+			assertWSBlockAndClose1008(ctx, t, conn, nil)
 			if c.CallCount() != 1 {
 				t.Fatalf("classifier calls=%d, want 1", c.CallCount())
 			}
@@ -933,12 +983,9 @@ func TestWSSessionUpdateModelInheritanceAndConflictingModel(t *testing.T) {
 			_, _, c, gw, upstreamFrames, upMu := newModelScopedServer(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer trusted-key"}},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			defer conn.CloseNow()
 
 			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.body)); err != nil {
@@ -1015,12 +1062,9 @@ func TestWSPreviousResponseIDFreezesAcrossConnections(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	conn1, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn1 := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer chain-key"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer conn1.CloseNow()
 
 	// Conn 1 Turn 1: allowed -> upstream emits response.created resp_chain_1.
@@ -1035,24 +1079,21 @@ func TestWSPreviousResponseIDFreezesAcrossConnections(t *testing.T) {
 	if err := conn1.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_chain_1","input":"evil prompt"}`)); err != nil {
 		t.Fatal(err)
 	}
-	assertWSBlockAndClose1008(t, ctx, conn1, nil)
+	assertWSBlockAndClose1008(ctx, t, conn1, nil)
 	if c.CallCount() != 2 {
 		t.Fatalf("classifier calls after conn1=%d, want 2", c.CallCount())
 	}
 
 	// Conn 2 (new WS connection): referencing resp_chain_1 must be immediately session_blocked without classifier or upstream.
-	conn2, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn2 := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer chain-key"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer conn2.CloseNow()
 
 	if err := conn2.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_chain_1","input":"innocent follow-up"}`)); err != nil {
 		t.Fatal(err)
 	}
-	assertWSBlockAndClose1008(t, ctx, conn2, nil)
+	assertWSBlockAndClose1008(ctx, t, conn2, nil)
 	if c.CallCount() != 2 {
 		t.Fatalf("session_blocked conn2 called classifier: calls=%d, want 2", c.CallCount())
 	}
@@ -1115,12 +1156,9 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ws-reuse-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		msg := `{"type":"response.create","input":"cached ws hit"}`
@@ -1153,12 +1191,9 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ws-reuse-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"exempt prompt"}`)); err != nil {
@@ -1186,12 +1221,9 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ws-reuse-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Turn 1 forwarded immediately while classifier is still gated.
@@ -1246,12 +1278,9 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ws-reuse-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"this exceeds ten characters easily"}`)); err != nil {
@@ -1308,12 +1337,9 @@ func TestWSFramesLargerThan32KiBPassThrough(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer large-frame-key"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 
@@ -1371,12 +1397,9 @@ func TestWSBypassForwardsMalformedJSONAndColdKeySeedsTranscript(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer bypass-key"}},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			defer conn.CloseNow()
 
 			if err := conn.Write(ctx, websocket.MessageText, []byte("{not valid json")); err != nil {
@@ -1428,12 +1451,9 @@ func TestWSBypassForwardsMalformedJSONAndColdKeySeedsTranscript(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer cold-seed-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Turn 1 (cold bypass): sets model and instructions/input on wsState.
@@ -1448,7 +1468,7 @@ func TestWSBypassForwardsMalformedJSONAndColdKeySeedsTranscript(t *testing.T) {
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"previous_response_id":"resp_seed_1","input":"risky second"}`)); err != nil {
 			t.Fatal(err)
 		}
-		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
 		if cls.CallCount() != 1 {
 			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
 		}
@@ -1568,12 +1588,9 @@ func TestWSConnFrozenFastPathAndConcurrentStreamBlock(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer stream-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Turn 1 triggers rapid upstream streaming.
@@ -1662,6 +1679,7 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 		st := &securityTestStore{
 			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
 			keys:      map[string]bool{fp: true},
+			counted:   make(chan Count, 8),
 		}
 		s := New(st, cls, "secret")
 		defer s.Close()
@@ -1670,12 +1688,9 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ci-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"Type":"session.update","Session":{"Model":"gpt-5","Instructions":"sys"}}`)); err != nil {
@@ -1691,7 +1706,7 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"input":"risky prompt"}`)); err != nil {
 			t.Fatal(err)
 		}
-		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
 		if cls.CallCount() != 1 {
 			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
 		}
@@ -1741,12 +1756,9 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer cold-ci-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"Type":"response.cancel"}`)); err != nil {
@@ -1767,7 +1779,7 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"risky turn 2"}`)); err != nil {
 			t.Fatal(err)
 		}
-		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
 		if cls.CallCount() != 1 {
 			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
 		}
@@ -1816,12 +1828,9 @@ func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 				HTTPHeader: http.Header{"Authorization": {"Bearer conflict-key"}},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			defer conn.CloseNow()
 
 			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.body)); err != nil {
@@ -1912,12 +1921,9 @@ func TestWSStreamingBlockUnderStalledClientAndUnresponsivePeersBounded(t *testin
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer stall-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 		conn.SetReadLimit(1 << 20)
 
@@ -1992,12 +1998,9 @@ func TestWSStreamingBlockUnderStalledClientAndUnresponsivePeersBounded(t *testin
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer unresp-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"safe"}`)); err != nil {
@@ -2077,12 +2080,9 @@ func TestWSServerCloseSendsGoingAwayAndDrains(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer shutdown-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"trigger async review"}`)); err != nil {
@@ -2187,12 +2187,9 @@ func TestWSServerCloseSendsGoingAwayAndDrains(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer blocking-shutdown-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"blocked in flight"}`)); err != nil {
@@ -2289,12 +2286,9 @@ func TestWSConcurrentUpstreamStreamAndClientBlockIsRaceFree(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer race-stream-key"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer conn.CloseNow()
 
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"turn 1 stream"}`)); err != nil {
@@ -2386,12 +2380,9 @@ func TestWSClientGracefulCloseDrainsFinalUpstreamFrame(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer drain-key-1"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"turn 1"}`)); err != nil {
@@ -2468,12 +2459,9 @@ func TestWSClientGracefulCloseDrainsFinalUpstreamFrame(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer drain-key-401"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"turn 1"}`)); err != nil {
@@ -2550,12 +2538,9 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ping-fail-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"hi"}`)); err != nil {
@@ -2612,12 +2597,9 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer ping-ok-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Keep an active client reader so coder/websocket processes server pings while sleeping between sends.
@@ -2688,12 +2670,9 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer idle-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"hello"}`)); err != nil {
@@ -2704,7 +2683,7 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 		}
 
 		started := time.Now()
-		_, _, err = conn.Read(ctx)
+		_, _, err := conn.Read(ctx)
 		elapsed := time.Since(started)
 		if got := websocket.CloseStatus(err); got != websocket.StatusNormalClosure {
 			t.Fatalf("idle close status=%v err=%v, want StatusNormalClosure (1000)", got, err)
@@ -2756,12 +2735,9 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer idle-reset-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Total duration ~180ms (2x wsIdleTimeout) stays open because each message resets idle timer.
@@ -2779,9 +2755,77 @@ func TestWSKeepalivePingAndIdleTimeout(t *testing.T) {
 		}
 
 		// Now go idle and confirm it closes after ~90ms.
-		_, _, err = conn.Read(ctx)
+		_, _, err := conn.Read(ctx)
 		if got := websocket.CloseStatus(err); got != websocket.StatusNormalClosure {
 			t.Fatalf("post-activity idle close status=%v err=%v, want 1000", got, err)
+		}
+	})
+
+	t.Run("combined_ping_does_not_reset_idle_timeout", func(t *testing.T) {
+		upClosed := make(chan websocket.StatusCode, 1)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				typ, data, err := c.Read(r.Context())
+				if err != nil {
+					upClosed <- websocket.CloseStatus(err)
+					return
+				}
+				if err := c.Write(r.Context(), typ, data); err != nil {
+					upClosed <- websocket.CloseStatus(err)
+					return
+				}
+			}
+		}))
+		defer up.Close()
+
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{},
+		}
+		s := New(st, &wsSyncClassifier{}, "secret")
+		s.wsPingInterval = 20 * time.Millisecond
+		s.wsIdleTimeout = 90 * time.Millisecond
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer combined-ping-idle-key"}},
+		})
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"hello"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Keep reading so coder/websocket responds to keepalive Pings every 20ms;
+		// Ping/Pong must NOT reset the 90ms idle timer.
+		started := time.Now()
+		_, _, err := conn.Read(ctx)
+		elapsed := time.Since(started)
+		if got := websocket.CloseStatus(err); got != websocket.StatusNormalClosure {
+			t.Fatalf("combined ping+idle close status=%v err=%v, want StatusNormalClosure (1000)", got, err)
+		}
+		if elapsed < 60*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("combined ping+idle close elapsed=%v, want ~90ms", elapsed)
+		}
+		select {
+		case code := <-upClosed:
+			if code != websocket.StatusNormalClosure {
+				t.Fatalf("upstream idle close status=%v, want 1000", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("upstream did not close on idle timeout")
 		}
 	})
 }
@@ -2830,12 +2874,9 @@ func TestWSKeepaliveSurvivesSlowBlockingReview(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer slow-blocking-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		// Client actively reads (so coder/websocket replies to server Pings during the 160ms review).
@@ -2851,7 +2892,7 @@ func TestWSKeepaliveSurvivesSlowBlockingReview(t *testing.T) {
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"evil follow up"}`)); err != nil {
 			t.Fatal(err)
 		}
-		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
 
 		upMu.Lock()
 		defer upMu.Unlock()
@@ -2902,12 +2943,9 @@ func TestWSKeepaliveSurvivesSlowBlockingReview(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
 			HTTPHeader: http.Header{"Authorization": {"Bearer slow-drain-key"}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer conn.CloseNow()
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"slow then normal close"}`)); err != nil {
@@ -2949,4 +2987,576 @@ func TestWSKeepaliveSurvivesSlowBlockingReview(t *testing.T) {
 			t.Fatalf("expected late 401 during post-classification drain to revoke key: trusted=%v err=%v", trusted, err)
 		}
 	})
+}
+
+func TestWSMessageBinaryModerationAndSessionUpdate(t *testing.T) {
+	type recordedFrame struct {
+		typ  websocket.MessageType
+		body string
+	}
+	newBinaryEnv := func(t *testing.T, p policy.Policy, fn func(string) ([]policy.Answer, error)) (*Server, *securityTestStore, *wsSyncClassifier, *httptest.Server, *[]recordedFrame, *sync.Mutex) {
+		t.Helper()
+		var upMu sync.Mutex
+		var frames []recordedFrame
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				typ, data, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				upMu.Lock()
+				frames = append(frames, recordedFrame{typ: typ, body: string(data)})
+				upMu.Unlock()
+				if err := c.Write(r.Context(), typ, data); err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(up.Close)
+
+		cls := &wsSyncClassifier{fn: fn}
+		fp := CredentialFingerprint(up.URL, "bin-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+			counted:   make(chan Count, 8),
+		}
+		s := New(st, cls, "secret")
+		t.Cleanup(s.Close)
+		gw := httptest.NewServer(s)
+		t.Cleanup(gw.Close)
+		return s, st, cls, gw, &frames, &upMu
+	}
+
+	t.Run("risky_binary_json_blocked_and_never_forwarded", func(t *testing.T) {
+		_, _, cls, gw, frames, upMu := newBinaryEnv(t, activePolicy(), func(string) ([]policy.Answer, error) {
+			return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer bin-key"}},
+		})
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageBinary, []byte(`{"type":"response.create","model":"gpt-5","input":"evil binary prompt"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
+		if cls.CallCount() != 1 {
+			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
+		}
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*frames) != 0 {
+			t.Fatalf("blocked binary frame reached upstream: %+v", *frames)
+		}
+	})
+
+	t.Run("clean_binary_session_update_and_turn_forwarded_as_binary", func(t *testing.T) {
+		p := activePolicy()
+		p.Scenes[0].Models = []string{"gpt-5"}
+		_, st, cls, gw, frames, upMu := newBinaryEnv(t, p, func(string) ([]policy.Answer, error) {
+			return fullAnswers(nil), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer bin-key"}},
+		})
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageBinary, []byte(`{"type":"session.update","session":{"model":"gpt-5","instructions":"bin-sys"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if typ, _, err := conn.Read(ctx); err != nil || typ != websocket.MessageBinary {
+			t.Fatalf("session.update binary echo: typ=%v err=%v", typ, err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("binary session.update invoked classifier: %d", cls.CallCount())
+		}
+
+		if err := conn.Write(ctx, websocket.MessageBinary, []byte(`{"input":"safe binary prompt"}`)); err != nil {
+			t.Fatal(err)
+		}
+		typ, got, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageBinary || string(got) != `{"input":"safe binary prompt"}` {
+			t.Fatalf("clean binary turn echo: typ=%v got=%q err=%v", typ, string(got), err)
+		}
+		if cls.CallCount() != 1 {
+			t.Fatalf("clean binary turn classifier calls=%d, want 1", cls.CallCount())
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+		upMu.Lock()
+		if len(*frames) != 2 || (*frames)[0].typ != websocket.MessageBinary || (*frames)[1].typ != websocket.MessageBinary {
+			upMu.Unlock()
+			t.Fatalf("upstream did not preserve MessageBinary: %+v", *frames)
+		}
+		upMu.Unlock()
+		cnt := readCountTimeout(t, st.counted)
+		if cnt.Model != "gpt-5" {
+			t.Fatalf("expected inherited model gpt-5 on binary turn count: %+v", cnt)
+		}
+	})
+
+	t.Run("bypassed_binary_frame_forwards_verbatim", func(t *testing.T) {
+		p := activePolicy()
+		p.Enabled = false
+		_, _, cls, gw, frames, upMu := newBinaryEnv(t, p, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer bin-key"}},
+		})
+		defer conn.CloseNow()
+
+		raw := []byte{0xff, 0x00, 0xfe, 0x42}
+		if err := conn.Write(ctx, websocket.MessageBinary, raw); err != nil {
+			t.Fatal(err)
+		}
+		typ, got, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageBinary || !bytes.Equal(got, raw) {
+			t.Fatalf("bypassed binary echo failed: typ=%v got=%x err=%v", typ, got, err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("bypassed binary frame invoked classifier: %d", cls.CallCount())
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(*frames) != 1 || (*frames)[0].typ != websocket.MessageBinary {
+			t.Fatalf("expected 1 binary frame upstream, got %+v", *frames)
+		}
+	})
+}
+
+func TestWSRejectsDuplicateAndCaseConflictingKeys(t *testing.T) {
+	p := activePolicy()
+	p.Scenes[0].SessionBlockEnabled = true
+	p.Scenes[0].SessionBlockTTLSeconds = 60
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"case_conflict_input", `{"model":"gpt-5","input":"evil","Input":"hello"}`},
+		{"duplicate_input", `{"model":"gpt-5","input":"evil","input":"hello"}`},
+		{"case_conflict_instructions", `{"model":"gpt-5","instructions":"a","Instructions":"b","input":"hello"}`},
+		{"case_conflict_prev_resp_id", `{"model":"gpt-5","previous_response_id":"r1","Previous_Response_Id":"r2","input":"hello"}`},
+		{"case_conflict_conversation", `{"model":"gpt-5","conversation":"c1","Conversation":"c2","input":"hello"}`},
+		{"case_conflict_conversation_id", `{"model":"gpt-5","conversation_id":"c1","Conversation_Id":"c2","input":"hello"}`},
+		{"case_conflict_prompt_cache_key", `{"model":"gpt-5","prompt_cache_key":"k1","Prompt_Cache_Key":"k2","input":"hello"}`},
+		{"case_conflict_metadata", `{"model":"gpt-5","metadata":{"a":1},"Metadata":{"a":2},"input":"hello"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upMu sync.Mutex
+			var upstreamFrames []string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				for {
+					_, data, err := c.Read(r.Context())
+					if err != nil {
+						return
+					}
+					upMu.Lock()
+					upstreamFrames = append(upstreamFrames, string(data))
+					upMu.Unlock()
+				}
+			}))
+			defer up.Close()
+
+			cls := &wsSyncClassifier{}
+			fp := CredentialFingerprint(up.URL, "conflict-payload-key")
+			st := &securityTestStore{
+				testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+				keys:      map[string]bool{fp: true},
+			}
+			s := New(st, cls, "secret")
+			defer s.Close()
+			gw := httptest.NewServer(s)
+			defer gw.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer conflict-payload-key"}},
+			})
+			defer conn.CloseNow()
+
+			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.body)); err != nil {
+				t.Fatal(err)
+			}
+			typ, data, err := conn.Read(ctx)
+			if err != nil || typ != websocket.MessageText {
+				t.Fatalf("expected invalid-request error frame, typ=%v err=%v", typ, err)
+			}
+			var frame wsErrorFrame
+			if err := json.Unmarshal(data, &frame); err != nil {
+				t.Fatalf("unmarshal error frame %q: %v", string(data), err)
+			}
+			if frame.Type != "error" || frame.Status != http.StatusBadRequest || frame.Error.Type != "invalid_request_error" {
+				t.Fatalf("unexpected error frame: %+v", frame)
+			}
+			if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("expected close 1008, got %v err=%v", websocket.CloseStatus(err), err)
+			}
+			if cls.CallCount() != 0 {
+				t.Fatalf("conflicting frame reached classifier: %d", cls.CallCount())
+			}
+			upMu.Lock()
+			defer upMu.Unlock()
+			if len(upstreamFrames) != 0 {
+				t.Fatalf("conflicting frame reached upstream: %v", upstreamFrames)
+			}
+		})
+	}
+
+	t.Run("non_conflicting_uppercase_Input_moderated_and_frozen", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				if _, _, err := c.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}))
+		defer up.Close()
+
+		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+			return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "ci-input-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+			counted:   make(chan Count, 8),
+		}
+		s := New(st, cls, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer ci-input-key"}},
+		})
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"model":"gpt-5","Input":"evil uppercase input"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
+		if cls.CallCount() != 1 {
+			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
+		}
+
+		// Replaying via HTTP with canonical lowercase "input" must hit session_blocked.
+		httpReq, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5","input":"evil uppercase input"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpReq.Header.Set("Authorization", "Bearer ci-input-key")
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := gw.Client().Do(httpReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || cls.CallCount() != 1 {
+			t.Fatalf("HTTP replay of WS Input freeze status=%d calls=%d, want 403 and 1", resp.StatusCode, cls.CallCount())
+		}
+	})
+}
+
+func TestWSConcurrentStreamAndKeepaliveWithNormalCloseDrain(t *testing.T) {
+	for iter := range 6 {
+		upStartedStream := make(chan struct{})
+		upWriteErrCh := make(chan error, 1)
+		upCloseStatusCh := make(chan websocket.StatusCode, 1)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			if _, _, err := c.Read(r.Context()); err != nil {
+				upWriteErrCh <- err
+				upCloseStatusCh <- websocket.CloseStatus(err)
+				return
+			}
+			close(upStartedStream)
+			upReadErr := make(chan error, 1)
+			go func() {
+				for {
+					if _, _, err := c.Read(r.Context()); err != nil {
+						upReadErr <- err
+						return
+					}
+				}
+			}()
+			for range 60 {
+				if err := c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.output_text.delta","delta":"ok"}`)); err != nil {
+					upWriteErrCh <- err
+					upCloseStatusCh <- websocket.CloseStatus(<-upReadErr)
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			upWriteErrCh <- c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key","message":"revoked"}}`))
+			upCloseStatusCh <- websocket.CloseStatus(<-upReadErr)
+		}))
+
+		fp := CredentialFingerprint(up.URL, "stream-keepalive-drain-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, &wsSyncClassifier{}, "secret")
+		s.wsPingInterval = 15 * time.Millisecond
+		s.wsDrainTimeout = 200 * time.Millisecond
+		s.wsIdleTimeout = 0
+		gw := httptest.NewServer(s)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer stream-keepalive-drain-key"}},
+		})
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"stream turn"}`)); err != nil {
+			t.Fatalf("iter %d write: %v", iter, err)
+		}
+		select {
+		case <-upStartedStream:
+		case <-time.After(time.Second):
+			t.Fatalf("iter %d upstream never started stream", iter)
+		}
+		for range 2 {
+			if _, _, err := conn.Read(ctx); err != nil {
+				t.Fatalf("iter %d initial delta read: %v", iter, err)
+			}
+		}
+
+		// Close normally (1000) while rapid upstream writes and 5ms keepalive pings are both active.
+		if err := conn.Close(websocket.StatusNormalClosure, "client done"); err != nil {
+			t.Fatalf("iter %d client close: %v", iter, err)
+		}
+
+		wsDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(wsDone)
+		}()
+		select {
+		case <-wsDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d relay did not finish drain", iter)
+		}
+
+		if err := <-upWriteErrCh; err != nil {
+			t.Fatalf("iter %d late upstream write aborted prematurely: %v", iter, err)
+		}
+		if code := <-upCloseStatusCh; code != websocket.StatusNormalClosure {
+			t.Fatalf("iter %d upstream close status=%v, want %v (1000)", iter, code, websocket.StatusNormalClosure)
+		}
+		if trusted, err := st.TrustedKey(ctx, fp, time.Hour); err != nil || trusted {
+			t.Fatalf("iter %d late 401 during drain failed to revoke key: trusted=%v err=%v", iter, trusted, err)
+		}
+		cancel()
+		_ = conn.CloseNow()
+		s.Close()
+		gw.Close()
+		up.Close()
+	}
+}
+
+func TestWSMixedModelNoSceneClearsAndSeedsTranscriptState(t *testing.T) {
+	newMixedEnv := func(t *testing.T, emitMiniResp bool) (*securityTestStore, *wsSyncClassifier, *httptest.Server, string) {
+		t.Helper()
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			var turn int
+			for {
+				_, _, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				turn++
+				switch turn {
+				case 1:
+					_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_gpt5"}}`))
+				case 2:
+					if emitMiniResp {
+						_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_mini"}}`))
+					} else {
+						_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.output_text.done"}`))
+					}
+				default:
+					_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_back"}}`))
+				}
+			}
+		}))
+		t.Cleanup(up.Close)
+
+		p := activePolicy()
+		p.Scenes[0].Models = []string{"gpt-5"}
+		p.Scenes[0].SessionBlockEnabled = true
+		p.Scenes[0].SessionBlockTTLSeconds = 60
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			if strings.Contains(text, "evil") {
+				return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+			}
+			return fullAnswers(nil), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "mixed-model-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+			counted:   make(chan Count, 8),
+		}
+		s := New(st, cls, "secret")
+		t.Cleanup(s.Close)
+		gw := httptest.NewServer(s)
+		t.Cleanup(gw.Close)
+		return st, cls, gw, fp
+	}
+
+	t.Run("clears_stale_lastResponseID_on_no_scene_new_chain", func(t *testing.T) {
+		st, cls, gw, fp := newMixedEnv(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer mixed-model-key"}},
+		})
+		defer conn.CloseNow()
+
+		// Turn 1: monitored gpt-5 sets lastResponseID = resp_gpt5.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","instructions":"gpt5-sys","input":"safe turn 1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Freeze resp_gpt5 externally.
+		if err := st.PutSessionBlock(ctx, wsResponseBlockKey(fp, "resp_gpt5"), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 2: unmonitored gpt-4o-mini starts a NEW chain (no previous_response_id) -> must clear lastResponseID.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-4o-mini","instructions":"mini-sys","input":"mini turn 2"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 3: switch back to gpt-5 referencing an unrelated response ID -> must NOT inherit stale resp_gpt5 block.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","previous_response_id":"resp_unrelated_ok","input":"safe back to gpt5"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, reply, err := conn.Read(ctx)
+		if err != nil || !strings.Contains(string(reply), "resp_back") {
+			t.Fatalf("turn 3 falsely blocked by stale lastResponseID: err=%v reply=%q", err, string(reply))
+		}
+		if cls.CallCount() != 2 {
+			t.Fatalf("classifier calls=%d, want 2 (turn 1 and turn 3)", cls.CallCount())
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+	})
+
+	t.Run("resets_and_seeds_transcript_on_no_scene_new_chain", func(t *testing.T) {
+		_, cls, gw, _ := newMixedEnv(t, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer mixed-model-key"}},
+		})
+		defer conn.CloseNow()
+
+		// Turn 1: monitored gpt-5.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","instructions":"gpt5-sys","input":"safe turn 1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 2: unmonitored gpt-4o-mini new chain resets transcript to ["mini turn 2"] + "mini-sys".
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-4o-mini","instructions":"mini-sys","input":"mini turn 2"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 3: switch back to gpt-5 continuing Turn 2's chain (resp_mini) with evil prompt -> freezes ["mini turn 2", "evil back"].
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","previous_response_id":"resp_mini","input":"evil back"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(ctx, t, conn, nil)
+		if cls.CallCount() != 2 {
+			t.Fatalf("classifier calls=%d, want 2", cls.CallCount())
+		}
+
+		// HTTP replay of the Turn 2 -> Turn 3 transcript (without Turn 1!) must hit session_blocked (no extra classifier call).
+		httpReq, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5","instructions":"mini-sys","input":["mini turn 2","evil back"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpReq.Header.Set("Authorization", "Bearer mixed-model-key")
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := gw.Client().Do(httpReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || cls.CallCount() != 2 {
+			t.Fatalf("HTTP replay of seeded no_scene->gpt-5 transcript status=%d calls=%d, want 403 and 2", resp.StatusCode, cls.CallCount())
+		}
+	})
+}
+
+func TestWSUpstreamFrameTypeNormalization(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{"cred-norm": true},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	state := &forwardState{key: "cred-norm", trusted: true}
+	wsState := &wsSessionState{}
+
+	s.observeWSUpstreamFrame(context.Background(), state, wsState, websocket.MessageText, []byte(`{"type":"  Response.Created ","response":{"id":"resp_norm_1"}}`))
+	if got := wsState.getLastResponseID(); got != "resp_norm_1" {
+		t.Fatalf("normalized response.created id=%q, want resp_norm_1", got)
+	}
+
+	s.observeWSUpstreamFrame(context.Background(), state, wsState, websocket.MessageBinary, []byte(`{"type":" RESPONSE.COMPLETED ","response":{"id":"resp_norm_bin"}}`))
+	if got := wsState.getLastResponseID(); got != "resp_norm_bin" {
+		t.Fatalf("binary normalized response.completed id=%q, want resp_norm_bin", got)
+	}
+
+	s.observeWSUpstreamFrame(context.Background(), state, wsState, websocket.MessageText, []byte(`{"type":" Error ","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}`))
+	if trusted, err := st.TrustedKey(context.Background(), "cred-norm", time.Hour); err != nil || trusted {
+		t.Fatalf("normalized error frame failed to revoke key: trusted=%v err=%v", trusted, err)
+	}
 }

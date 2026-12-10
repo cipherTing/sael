@@ -187,3 +187,62 @@ func TestAnthropicSessionIDExtractsJSONAndSuffixFormats(t *testing.T) {
 		t.Fatalf("suffix user_id=%q", got)
 	}
 }
+
+func TestExtractRejectsConflictingTopLevelKeys(t *testing.T) {
+	cases := []struct {
+		name      string
+		path      string
+		body      string
+		wantField string
+		wantModel bool
+	}{
+		{"responses_case_conflict_input", "/v1/responses", `{"model":"gpt-5","input":"evil","Input":"hello"}`, "input", false},
+		{"responses_duplicate_input", "/v1/responses", `{"model":"gpt-5","input":"evil","input":"hello"}`, "input", false},
+		{"responses_duplicate_model", "/v1/responses", `{"model":"gpt-5","Model":"safe","input":"hello"}`, "model", true},
+		{"responses_duplicate_instructions", "/v1/responses", `{"model":"gpt-5","instructions":"a","Instructions":"b","input":"hello"}`, "instructions", false},
+		{"responses_duplicate_previous_response_id", "/v1/responses", `{"model":"gpt-5","previous_response_id":"r1","Previous_Response_Id":"r2","input":"hello"}`, "previous_response_id", false},
+		{"responses_duplicate_conversation", "/v1/responses", `{"model":"gpt-5","conversation":"c1","Conversation":"c2","input":"hello"}`, "conversation", false},
+		{"responses_duplicate_conversation_id", "/v1/responses", `{"model":"gpt-5","conversation_id":"c1","Conversation_Id":"c2","input":"hello"}`, "conversation_id", false},
+		{"responses_duplicate_prompt_cache_key", "/v1/responses", `{"model":"gpt-5","prompt_cache_key":"k1","Prompt_Cache_Key":"k2","input":"hello"}`, "prompt_cache_key", false},
+		{"chat_duplicate_messages", "/v1/chat/completions", `{"model":"gpt-5","messages":[{"role":"user","content":"evil"}],"Messages":[{"role":"user","content":"safe"}]}`, "messages", false},
+		{"anthropic_duplicate_metadata", "/v1/messages", `{"model":"claude","metadata":{"user_id":"a"},"Metadata":{"user_id":"b"},"messages":[{"role":"user","content":"hi"}]}`, "metadata", false},
+		{"images_duplicate_prompt", "/v1/images/generations", `{"model":"gpt-image-1","prompt":"evil","Prompt":"safe"}`, "prompt", false},
+		{"gemini_duplicate_contents", "/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"role":"user","parts":[{"text":"evil"}]}],"Contents":[{"role":"user","parts":[{"text":"safe"}]}]}`, "contents", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Extract(tc.path, []byte(tc.body))
+			if !errors.Is(err, ErrConflictingField) {
+				t.Fatalf("Extract err=%v, want ErrConflictingField", err)
+			}
+			if errors.Is(err, ErrConflictingModel) != tc.wantModel {
+				t.Fatalf("errors.Is(ErrConflictingModel)=%v, want %v (err=%v)", errors.Is(err, ErrConflictingModel), tc.wantModel, err)
+			}
+		})
+	}
+
+	// Single-pass ConflictingTopLevelKeys ignores nested conflicts and matches non-conflicting case variants.
+	if conflict, err := ConflictingTopLevelKeys([]byte(`{"model":"gpt-5","Input":"hello","nested":{"input":"a","Input":"b"}}`), guardedTopLevelKeys...); err != nil || conflict != "" {
+		t.Fatalf("nested conflict leaked: conflict=%q err=%v", conflict, err)
+	}
+	got, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","Previous_Response_Id":"resp_1","Input":"hello"}`))
+	if err != nil || got.Text != "hello" || got.Parameters.PreviousResponseID != "resp_1" {
+		t.Fatalf("case-variant single-key extraction failed: got=%+v err=%v", got, err)
+	}
+}
+
+func TestMultipartRejectsDuplicateModelParts(t *testing.T) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	_ = writer.WriteField("model", "gpt-image-1")
+	_ = writer.WriteField("model", "safe-model")
+	_ = writer.WriteField("prompt", "draw a lake")
+	_ = writer.Close()
+
+	if _, err := ExtractModel("/v1/images/edits", writer.FormDataContentType(), body.Bytes()); !errors.Is(err, ErrConflictingModel) {
+		t.Fatalf("ExtractModel duplicate multipart model err=%v, want ErrConflictingModel", err)
+	}
+	if _, err := ExtractWithContentType("/v1/images/edits", writer.FormDataContentType(), body.Bytes()); !errors.Is(err, ErrConflictingModel) {
+		t.Fatalf("ExtractWithContentType duplicate multipart model err=%v, want ErrConflictingModel", err)
+	}
+}

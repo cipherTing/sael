@@ -498,6 +498,7 @@ for i = 3, #ARGV do
 	if not cur or tonumber(cur) < untilMs then
 		redis.call('ZADD', KEYS[1], untilMs, member)
 	end
+	-- Keep the longest expiry per length.
 end
 local expires = redis.call('PEXPIRETIME', KEYS[1])
 if expires == -1 or (expires >= 0 and expires < untilMs) then
@@ -529,9 +530,11 @@ func (s *RedisStore) SessionBlockLengths(ctx context.Context, scope string, now 
 	if scope == "" {
 		return nil, nil
 	}
-	members, err := s.redis.ZRangeByScore(ctx, sessionBlockLengthsRedisKey(scope), &redis.ZRangeBy{
-		Min: "(" + strconv.FormatInt(now.UnixMilli(), 10),
-		Max: "+inf",
+	members, err := s.redis.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:     sessionBlockLengthsRedisKey(scope),
+		Start:   "(" + strconv.FormatInt(now.UnixMilli(), 10),
+		Stop:    "+inf",
+		ByScore: true,
 	}).Result()
 	if err != nil {
 		return nil, err
