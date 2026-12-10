@@ -1,12 +1,16 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"slices"
@@ -174,6 +178,15 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	connCtx, connCancel := context.WithCancel(baseCtx)
 	defer connCancel()
 
+	var rawMu sync.Mutex
+	var upstreamRawConn net.Conn
+	dialCtx := httptrace.WithClientTrace(connCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			rawMu.Lock()
+			upstreamRawConn = info.Conn
+			rawMu.Unlock()
+		},
+	})
 	dialClient := &http.Client{
 		Transport: s.transport,
 		Timeout:   s.wsDialTimeout,
@@ -181,12 +194,15 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 			return http.ErrUseLastResponse
 		},
 	}
-	upstreamConn, resp, err := websocket.Dial(connCtx, upstreamWSURL(target, r), &websocket.DialOptions{
+	upstreamConn, resp, err := websocket.Dial(dialCtx, upstreamWSURL(target, r), &websocket.DialOptions{
 		HTTPClient:      dialClient,
 		HTTPHeader:      dialHeaders,
 		Subprotocols:    parseSubprotocols(r.Header),
 		CompressionMode: websocket.CompressionContextTakeover,
 	})
+	rawMu.Lock()
+	upRaw := upstreamRawConn
+	rawMu.Unlock()
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			defer resp.Body.Close()
@@ -228,7 +244,8 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	if sp := upstreamConn.Subprotocol(); sp != "" {
 		negotiatedSubprotocols = []string{sp}
 	}
-	clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+	captureW := &wsHijackCapture{ResponseWriter: w}
+	clientConn, err := websocket.Accept(captureW, r, &websocket.AcceptOptions{
 		Subprotocols:       negotiatedSubprotocols,
 		InsecureSkipVerify: true,
 		CompressionMode:    websocket.CompressionContextTakeover,
@@ -237,6 +254,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 		_ = upstreamConn.CloseNow()
 		return
 	}
+	clientRaw := captureW.rawConn
 
 	readLimit := s.MaxBodyBytes
 	if readLimit <= 0 {
@@ -256,7 +274,55 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	s.reviewMu.Unlock()
 	defer s.wsWG.Done()
 
-	s.relayWebSocket(connCtx, connCancel, r, protocolName, state, coldTurnBypass, clientConn, upstreamConn)
+	s.relayWebSocket(connCtx, connCancel, r, protocolName, state, coldTurnBypass, clientConn, upstreamConn, clientRaw, upRaw)
+}
+
+type wsHijackCapture struct {
+	http.ResponseWriter
+	rawConn net.Conn
+}
+
+func (h *wsHijackCapture) Unwrap() http.ResponseWriter {
+	return h.ResponseWriter
+}
+
+func (h *wsHijackCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err == nil {
+		h.rawConn = conn
+	}
+	return conn, brw, err
+}
+
+func closeWSBounded(conn *websocket.Conn, rawConn net.Conn, code websocket.StatusCode, reason string, timeout time.Duration, cancelRead context.CancelFunc) {
+	if conn == nil {
+		if cancelRead != nil {
+			cancelRead()
+		}
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = conn.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if cancelRead != nil {
+			cancelRead()
+		}
+	case <-timer.C:
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		if cancelRead != nil {
+			cancelRead()
+		}
+		_ = conn.CloseNow()
+		<-done
+	}
 }
 
 type wsSessionState struct {
@@ -345,6 +411,7 @@ func (s *Server) relayWebSocket(
 	state *forwardState,
 	coldTurnBypass bool,
 	clientConn, upstreamConn *websocket.Conn,
+	clientRawConn, upstreamRawConn net.Conn,
 ) {
 	defer connCancel()
 	defer func() {
@@ -372,7 +439,7 @@ func (s *Server) relayWebSocket(
 				if relayCtx.Err() == nil && !wsState.clientStopped.Load() {
 					var ce websocket.CloseError
 					if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
-						_ = clientConn.Close(ce.Code, trimCloseReason(ce.Reason))
+						closeWSBounded(clientConn, clientRawConn, ce.Code, trimCloseReason(ce.Reason), 200*time.Millisecond, nil)
 					}
 				}
 				relayCancel()
@@ -402,7 +469,7 @@ func (s *Server) relayWebSocket(
 				if relayCtx.Err() == nil {
 					var ce websocket.CloseError
 					if errors.As(err, &ce) && validWSCloseCode(ce.Code) {
-						_ = upstreamConn.Close(ce.Code, trimCloseReason(ce.Reason))
+						closeWSBounded(upstreamConn, upstreamRawConn, ce.Code, trimCloseReason(ce.Reason), 200*time.Millisecond, nil)
 					}
 				}
 				upstreamWriteCancel()
@@ -413,7 +480,9 @@ func (s *Server) relayWebSocket(
 			var blockErr *wsBlockError
 			if msgType == websocket.MessageText {
 				if eventType, isObject := parseWSEventType(payload); isObject && eventType == "session.update" {
-					updateWSSessionFromUpdate(wsState, payload)
+					if updateErr := updateWSSessionFromUpdate(wsState, payload); updateErr != nil {
+						forward, blockErr = s.handleWSSessionUpdateError(relayCtx, state, wsState, updateErr)
+					}
 				} else if isObject && isWSControlEvent(eventType) {
 					// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
 				} else {
@@ -424,6 +493,9 @@ func (s *Server) relayWebSocket(
 				wsState.clientStopped.Store(true)
 				if blockErr != nil {
 					if blockErr.writeFrame {
+						// Allow a healthy in-flight upstream->client write to finish cleanly,
+						// while aborting a stalled client write so clientWriteMu cannot deadlock.
+						writeAbortTimer := time.AfterFunc(200*time.Millisecond, upstreamWriteCancel)
 						writeCtx, writeCancel := context.WithTimeout(connCtx, 2*time.Second)
 						if blockErr.eventID == "evt_sael_prompt_guard_blocked" {
 							_ = writeWSBlock(writeCtx, clientConn, &wsState.clientWriteMu, blockErr.requestID, blockErr.message)
@@ -431,22 +503,12 @@ func (s *Server) relayWebSocket(
 							_ = writeWSErrorFrame(writeCtx, clientConn, &wsState.clientWriteMu, blockErr.eventID, blockErr.status, blockErr.errType, blockErr.code, blockErr.message)
 						}
 						writeCancel()
+						writeAbortTimer.Stop()
 					}
-					reason := trimCloseReason(blockErr.closeReason)
-					_ = clientConn.Close(blockErr.closeCode, reason)
 					upstreamWriteCancel()
-					upCloseDone := make(chan struct{})
-					go func() {
-						_ = upstreamConn.Close(blockErr.closeCode, reason)
-						close(upCloseDone)
-					}()
-					select {
-					case <-upCloseDone:
-					case <-time.After(200 * time.Millisecond):
-						relayCancel()
-						<-upCloseDone
-					}
-					relayCancel()
+					reason := trimCloseReason(blockErr.closeReason)
+					closeWSBounded(clientConn, clientRawConn, blockErr.closeCode, reason, 200*time.Millisecond, nil)
+					closeWSBounded(upstreamConn, upstreamRawConn, blockErr.closeCode, reason, 200*time.Millisecond, relayCancel)
 					return
 				}
 				upstreamWriteCancel()
@@ -464,15 +526,34 @@ func (s *Server) relayWebSocket(
 	wg.Wait()
 }
 
-func parseWSEventType(payload []byte) (eventType string, isObject bool) {
-	if conflict, err := protocol.ConflictingTopLevelKey(payload, "type"); err != nil || conflict {
-		return "", false
+func lookupJSONField(raw []byte, root map[string]json.RawMessage, name string) (json.RawMessage, bool, error) {
+	conflict, err := protocol.ConflictingTopLevelKey(raw, name)
+	if err != nil {
+		return nil, false, err
 	}
+	if conflict {
+		return nil, false, fmt.Errorf("conflicting %s field", name)
+	}
+	if val, ok := root[name]; ok {
+		return val, true, nil
+	}
+	for k, val := range root {
+		if strings.EqualFold(k, name) {
+			return val, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func parseWSEventType(payload []byte) (eventType string, isObject bool) {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(payload, &root) != nil || root == nil {
 		return "", false
 	}
-	rawType, ok := root["type"]
+	rawType, ok, err := lookupJSONField(payload, root, "type")
+	if err != nil {
+		return "", false
+	}
 	if !ok {
 		return "", true
 	}
@@ -496,26 +577,49 @@ func isWSControlEvent(eventType string) bool {
 	}
 }
 
-func updateWSSessionFromUpdate(wsState *wsSessionState, payload []byte) {
-	if wsState == nil {
-		return
+func updateWSSessionFromUpdate(wsState *wsSessionState, payload []byte) error {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &root); err != nil || root == nil {
+		return errors.New("invalid JSON request")
 	}
-	var root struct {
-		Session map[string]json.RawMessage `json:"session"`
+	rawSession, hasSession, err := lookupJSONField(payload, root, "session")
+	if err != nil {
+		return err
 	}
-	if json.Unmarshal(payload, &root) != nil || root.Session == nil {
-		return
+	if !hasSession || bytes.Equal(bytes.TrimSpace(rawSession), []byte("null")) {
+		return nil
 	}
-	if rawModel, ok := root.Session["model"]; ok {
-		var model string
-		if json.Unmarshal(rawModel, &model) == nil {
-			wsState.sessionModel = model
+	var sessionMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawSession, &sessionMap); err != nil || sessionMap == nil {
+		return errors.New("invalid session object")
+	}
+	rawModel, hasModel, err := lookupJSONField(rawSession, sessionMap, "model")
+	if err != nil {
+		return err
+	}
+	rawInstructions, hasInstructions, err := lookupJSONField(rawSession, sessionMap, "instructions")
+	if err != nil {
+		return err
+	}
+	var model string
+	hasValidModel := false
+	if hasModel && !bytes.Equal(bytes.TrimSpace(rawModel), []byte("null")) {
+		if err := json.Unmarshal(rawModel, &model); err != nil {
+			return errors.New("invalid session.model")
 		}
+		hasValidModel = true
 	}
-	if rawInstructions, ok := root.Session["instructions"]; ok {
+	if wsState == nil {
+		return nil
+	}
+	if hasValidModel {
+		wsState.sessionModel = model
+	}
+	if hasInstructions {
 		wsState.transcript.instructions = slices.Clone(rawInstructions)
 		wsState.transcript.hasInstructions = true
 	}
+	return nil
 }
 
 func (s *Server) seedWSStateBestEffort(r *http.Request, credential string, payload []byte, wsState *wsSessionState) {
@@ -526,16 +630,14 @@ func (s *Server) seedWSStateBestEffort(r *http.Request, credential string, paylo
 	if json.Unmarshal(payload, &root) != nil || root == nil {
 		return
 	}
-	if conflict, err := protocol.ConflictingTopLevelKey(payload, "model"); err == nil && !conflict {
-		if rawModel, ok := root["model"]; ok {
-			var model string
-			if json.Unmarshal(rawModel, &model) == nil && model != "" {
-				wsState.sessionModel = model
-			}
+	if rawModel, ok, err := lookupJSONField(payload, root, "model"); err == nil && ok {
+		var model string
+		if json.Unmarshal(rawModel, &model) == nil && model != "" {
+			wsState.sessionModel = model
 		}
 	}
 	var prevRespID string
-	if rawPrev, ok := root["previous_response_id"]; ok {
+	if rawPrev, ok, err := lookupJSONField(payload, root, "previous_response_id"); err == nil && ok {
 		_ = json.Unmarshal(rawPrev, &prevRespID)
 	}
 	prevRespID = strings.TrimSpace(prevRespID)
@@ -543,6 +645,88 @@ func (s *Server) seedWSStateBestEffort(r *http.Request, credential string, paylo
 		wsState.setLastResponseID("")
 	}
 	_ = sessionPlanForWSFrame(r, credential, s.clientIP(r), payload, &wsState.transcript, prevRespID)
+}
+
+type wsAdmissionResult struct {
+	policy           policy.Policy
+	moderated        bool
+	bypass           string
+	coldBypassUsed   bool
+	gatewayErrReason string
+}
+
+func (s *Server) checkWSAdmission(ctx context.Context, state *forwardState, wsState *wsSessionState, consumeColdTurn bool) wsAdmissionResult {
+	p, err := s.Store.Policy(ctx)
+	if err != nil {
+		return wsAdmissionResult{gatewayErrReason: "policy unavailable"}
+	}
+	if !p.Enabled {
+		return wsAdmissionResult{policy: p, bypass: "disabled"}
+	}
+	if !slices.ContainsFunc(p.Scenes, func(scene policy.Scene) bool { return scene.AppliesTo("openai_responses") }) {
+		return wsAdmissionResult{policy: p, bypass: "no_scene"}
+	}
+	credential := ""
+	if state != nil {
+		credential = state.key
+	}
+	if wsState != nil && wsState.coldTurnBypass {
+		if consumeColdTurn {
+			wsState.coldTurnBypass = false
+		}
+		return wsAdmissionResult{policy: p, bypass: "untrusted_key", coldBypassUsed: consumeColdTurn}
+	}
+	if credential == "" {
+		return wsAdmissionResult{policy: p, bypass: "untrusted_key"}
+	}
+	if s.Security == nil {
+		return wsAdmissionResult{gatewayErrReason: "credential state unavailable"}
+	}
+	trusted, err := s.Security.TrustedKey(ctx, credential, p.TrustedKeyIdle())
+	if err != nil {
+		return wsAdmissionResult{gatewayErrReason: "credential state unavailable"}
+	}
+	if !trusted {
+		return wsAdmissionResult{policy: p, bypass: "untrusted_key"}
+	}
+	return wsAdmissionResult{policy: p, moderated: true}
+}
+
+func (s *Server) handleWSSessionUpdateError(ctx context.Context, state *forwardState, wsState *wsSessionState, updateErr error) (bool, *wsBlockError) {
+	adm := s.checkWSAdmission(ctx, state, wsState, false)
+	if adm.gatewayErrReason != "" {
+		return false, &wsBlockError{
+			closeCode:   websocket.StatusInternalError,
+			closeReason: adm.gatewayErrReason,
+		}
+	}
+	if !adm.moderated {
+		return true, nil
+	}
+	requestID := newID()
+	count := Count{
+		ID:       requestID,
+		Time:     time.Now().UTC(),
+		Protocol: "openai_responses",
+		Outcome:  "invalid_json",
+	}
+	s.observeIngress(ctx, count)
+	s.recordCount(count)
+	return false, wsInvalidRequestError(requestID, updateErr.Error())
+}
+
+func wsInvalidRequestError(requestID, message string) *wsBlockError {
+	return &wsBlockError{
+		requestID:   requestID,
+		eventID:     "evt_sael_invalid_request",
+		status:      http.StatusBadRequest,
+		errType:     "invalid_request_error",
+		code:        "invalid_request",
+		message:     message,
+		closeCode:   websocket.StatusPolicyViolation,
+		closeReason: "invalid request",
+		writeFrame:  true,
+	}
 }
 
 func (s *Server) handleWSTurn(
@@ -576,70 +760,44 @@ func (s *Server) handleWSTurn(
 		s.recordCount(count)
 		return true, nil
 	}
-	gatewayErr := func(reason string) (bool, *wsBlockError) {
-		count.Outcome = "gateway_error"
-		s.observeIngress(turnCtx, count)
-		s.recordCount(count)
-		return false, &wsBlockError{
-			closeCode:   websocket.StatusInternalError,
-			closeReason: reason,
-		}
-	}
-
-	p, err := s.Store.Policy(turnCtx)
-	if err != nil {
-		return gatewayErr("policy unavailable")
-	}
-	if !p.Enabled {
-		return bypass("disabled")
-	}
-	if !slices.ContainsFunc(p.Scenes, func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) }) {
-		return bypass("no_scene")
-	}
 
 	credential := ""
 	if state != nil {
 		credential = state.key
 	}
-	if wsState != nil && wsState.coldTurnBypass {
-		wsState.coldTurnBypass = false
-		s.seedWSStateBestEffort(r, credential, payload, wsState)
-		return bypass("untrusted_key")
+	adm := s.checkWSAdmission(turnCtx, state, wsState, true)
+	if adm.gatewayErrReason != "" {
+		count.Outcome = "gateway_error"
+		s.observeIngress(turnCtx, count)
+		s.recordCount(count)
+		return false, &wsBlockError{
+			closeCode:   websocket.StatusInternalError,
+			closeReason: adm.gatewayErrReason,
+		}
 	}
-	if credential == "" {
-		return bypass("untrusted_key")
+	if !adm.moderated {
+		if adm.coldBypassUsed {
+			s.seedWSStateBestEffort(r, credential, payload, wsState)
+		}
+		return bypass(adm.bypass)
 	}
-	if s.Security == nil {
-		return gatewayErr("credential state unavailable")
-	}
-	trusted, err := s.Security.TrustedKey(turnCtx, credential, p.TrustedKeyIdle())
-	if err != nil {
-		return gatewayErr("credential state unavailable")
-	}
-	if !trusted {
-		return bypass("untrusted_key")
-	}
+	p := adm.policy
 
 	invalidReq := func(msg string) (bool, *wsBlockError) {
 		count.Outcome = "invalid_json"
 		s.observeIngress(turnCtx, count)
 		s.recordCount(count)
-		return false, &wsBlockError{
-			requestID:   requestID,
-			eventID:     "evt_sael_invalid_request",
-			status:      http.StatusBadRequest,
-			errType:     "invalid_request_error",
-			code:        "invalid_request",
-			message:     msg,
-			closeCode:   websocket.StatusPolicyViolation,
-			closeReason: "invalid request",
-			writeFrame:  true,
-		}
+		return false, wsInvalidRequestError(requestID, msg)
 	}
 
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &root); err != nil || root == nil {
 		return invalidReq("invalid JSON request")
+	}
+	if conflict, err := protocol.ConflictingTopLevelKey(payload, "type"); err != nil {
+		return invalidReq("invalid JSON request")
+	} else if conflict {
+		return invalidReq("conflicting type field")
 	}
 	for k, rawResp := range root {
 		if strings.EqualFold(k, "response") {

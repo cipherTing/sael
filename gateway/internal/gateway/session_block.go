@@ -134,7 +134,7 @@ func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload
 
 	var frameItems []json.RawMessage
 	if hasObject {
-		if rawInstr, ok := root["instructions"]; ok {
+		if rawInstr, ok, err := lookupJSONField(payload, root, "instructions"); err == nil && ok {
 			state.instructions = slices.Clone(rawInstr)
 			state.hasInstructions = true
 		}

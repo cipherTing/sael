@@ -1628,3 +1628,407 @@ func TestWSConnFrozenFastPathAndConcurrentStreamBlock(t *testing.T) {
 		}
 	})
 }
+
+func TestWSCaseInsensitiveSessionUpdateControlAndConflicts(t *testing.T) {
+	t.Run("case_insensitive_session_update_and_model", func(t *testing.T) {
+		var upMu sync.Mutex
+		var upstreamFrames []string
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				_, data, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				upMu.Lock()
+				upstreamFrames = append(upstreamFrames, string(data))
+				upMu.Unlock()
+				_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"session.updated"}`))
+			}
+		}))
+		defer up.Close()
+
+		p := activePolicy()
+		p.Scenes[0].Models = []string{"gpt-5"}
+		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+			return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "ci-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: p, upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, cls, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer ci-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"Type":"session.update","Session":{"Model":"gpt-5","Instructions":"sys"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("case-insensitive session.update invoked classifier: %d", cls.CallCount())
+		}
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"input":"risky prompt"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		if cls.CallCount() != 1 {
+			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
+		}
+		st.mu.Lock()
+		if len(st.events) != 1 || st.events[0].Model != "gpt-5" {
+			st.mu.Unlock()
+			t.Fatalf("expected inherited model gpt-5 on event, got %+v", st.events)
+		}
+		st.mu.Unlock()
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(upstreamFrames) != 1 {
+			t.Fatalf("upstream received blocked frame: %v", upstreamFrames)
+		}
+	})
+
+	t.Run("case_insensitive_control_event_keeps_cold_bypass", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				typ, data, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				if err := c.Write(r.Context(), typ, data); err != nil {
+					return
+				}
+			}
+		}))
+		defer up.Close()
+
+		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+			return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+		}}
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{},
+		}
+		s := New(st, cls, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer cold-ci-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"Type":"response.cancel"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"cold turn 1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cls.CallCount() != 0 {
+			t.Fatalf("case-insensitive control frame consumed cold bypass: calls=%d", cls.CallCount())
+		}
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"risky turn 2"}`)); err != nil {
+			t.Fatal(err)
+		}
+		assertWSBlockAndClose1008(t, ctx, conn, nil)
+		if cls.CallCount() != 1 {
+			t.Fatalf("classifier calls=%d, want 1", cls.CallCount())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "conflicting_session_model", body: `{"type":"session.update","session":{"model":"gpt-5","Model":"safe"}}`},
+		{name: "conflicting_session_object", body: `{"type":"session.update","session":{"model":"gpt-5"},"Session":{"model":"safe"}}`},
+		{name: "conflicting_session_instructions", body: `{"type":"session.update","session":{"instructions":"a","Instructions":"b"}}`},
+		{name: "conflicting_top_level_type", body: `{"type":"session.update","Type":"response.create","input":"evil"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upMu sync.Mutex
+			var upstreamFrames []string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				for {
+					_, data, err := c.Read(r.Context())
+					if err != nil {
+						return
+					}
+					upMu.Lock()
+					upstreamFrames = append(upstreamFrames, string(data))
+					upMu.Unlock()
+				}
+			}))
+			defer up.Close()
+
+			cls := &wsSyncClassifier{}
+			fp := CredentialFingerprint(up.URL, "conflict-key")
+			st := &securityTestStore{
+				testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+				keys:      map[string]bool{fp: true},
+			}
+			s := New(st, cls, "secret")
+			defer s.Close()
+			gw := httptest.NewServer(s)
+			defer gw.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer conflict-key"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+
+			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.body)); err != nil {
+				t.Fatal(err)
+			}
+			typ, data, err := conn.Read(ctx)
+			if err != nil || typ != websocket.MessageText {
+				t.Fatalf("expected invalid-request error frame, err=%v typ=%v", err, typ)
+			}
+			var frame wsErrorFrame
+			if err := json.Unmarshal(data, &frame); err != nil {
+				t.Fatalf("unmarshal error frame %q: %v", string(data), err)
+			}
+			if frame.Type != "error" || frame.Status != http.StatusBadRequest || frame.Error.Type != "invalid_request_error" {
+				t.Fatalf("unexpected error frame: %+v", frame)
+			}
+			if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("expected close 1008, got %v err=%v", websocket.CloseStatus(err), err)
+			}
+			upMu.Lock()
+			defer upMu.Unlock()
+			if len(upstreamFrames) != 0 || cls.CallCount() != 0 {
+				t.Fatalf("conflicting frame leaked: upstream=%v classifier=%d", upstreamFrames, cls.CallCount())
+			}
+		})
+	}
+}
+
+func TestWSStreamingBlockUnderStalledClientAndUnresponsivePeersBounded(t *testing.T) {
+	t.Run("stalled_client_and_unresponsive_upstream_do_not_deadlock_or_stall_5s", func(t *testing.T) {
+		var upMu sync.Mutex
+		var upstreamFrames []string
+		writeStalled := make(chan struct{})
+		stopFlood := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			upMu.Lock()
+			upstreamFrames = append(upstreamFrames, string(data))
+			upMu.Unlock()
+
+			// Flood 64 KiB deltas while ignoring client reads/close frames until stopFlood.
+			chunk := `{"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 64<<10) + `"}`
+			var once sync.Once
+			for {
+				select {
+				case <-stopFlood:
+					return
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				wCtx, wCancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
+				err := c.Write(wCtx, websocket.MessageText, []byte(chunk))
+				wCancel()
+				if err != nil {
+					once.Do(func() { close(writeStalled) })
+					<-stopFlood
+					return
+				}
+			}
+		}))
+		defer up.Close()
+		defer close(stopFlood)
+
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			if strings.Contains(text, "evil") {
+				return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+			}
+			return fullAnswers(nil), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "stall-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, cls, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer stall-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		conn.SetReadLimit(1 << 20)
+
+		// Send Turn 1 and intentionally DO NOT read so upstream->client fills TCP buffers and stalls inside clientConn.Write.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"safe stream"}`)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-writeStalled:
+		case <-ctx.Done():
+			t.Fatal("upstream flood never saturated gateway->client buffer")
+		}
+
+		// Send blocked Turn 2 while clientConn.Write is blocked holding clientWriteMu and upstream ignores close frames.
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"evil turn 2"}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait for relayWebSocket to finish via s.wsWG WITHOUT calling s.Close() (which would cancel wsContext).
+		started := time.Now()
+		relayDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(relayDone)
+		}()
+		select {
+		case <-relayDone:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relayWebSocket deadlocked/stalled waiting on blocked clientWriteMu or 5s WebSocket close handshake")
+		}
+		if elapsed := time.Since(started); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("teardown took %v, want < 1.5s", elapsed)
+		}
+		upMu.Lock()
+		defer upMu.Unlock()
+		if len(upstreamFrames) != 1 {
+			t.Fatalf("upstream received blocked turn 2: %d", len(upstreamFrames))
+		}
+	})
+
+	t.Run("unresponsive_upstream_and_client_close_timeout_bounded", func(t *testing.T) {
+		stopUp := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			_, _, _ = c.Read(r.Context())
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_1"}}`))
+			// Intentionally do not read or respond to close frames.
+			<-stopUp
+		}))
+		defer up.Close()
+		defer close(stopUp)
+
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			if strings.Contains(text, "evil") {
+				return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
+			}
+			return fullAnswers(nil), nil
+		}}
+		fp := CredentialFingerprint(up.URL, "unresp-key")
+		st := &securityTestStore{
+			testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+			keys:      map[string]bool{fp: true},
+		}
+		s := New(st, cls, "secret")
+		defer s.Close()
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer unresp-key"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"safe"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Send blocked Turn 2 and read ONLY the block error frame (do NOT call conn.Read again to echo close),
+		// so neither client nor upstream echoes a close frame; relayWebSocket must bound both closes via CloseNow/raw close.
+		started := time.Now()
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"evil"}`)); err != nil {
+			t.Fatal(err)
+		}
+		typ, data, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), "prompt_guard_blocked") {
+			t.Fatalf("expected block frame: typ=%v data=%q err=%v", typ, string(data), err)
+		}
+
+		relayDone := make(chan struct{})
+		go func() {
+			s.wsWG.Wait()
+			close(relayDone)
+		}()
+		select {
+		case <-relayDone:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relayWebSocket stalled in 5s Conn.Close handshake with unresponsive peers")
+		}
+		if elapsed := time.Since(started); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("block teardown with unresponsive peers took %v, want < 1.5s (no 5s stall)", elapsed)
+		}
+	})
+}
