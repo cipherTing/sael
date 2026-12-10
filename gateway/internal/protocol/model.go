@@ -38,18 +38,16 @@ func ConflictingTopLevelKeys(body []byte, names ...string) (string, error) {
 	if len(names) == 0 {
 		return "", nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err == io.EOF {
+	i := skipWS(body, 0)
+	if i >= len(body) {
 		return "", nil
 	}
-	if err != nil {
+	if body[i] != '{' {
+		if body[i] == '[' {
+			return "", nil
+		}
+		_, err := skipJSONValueBytes(body, i)
 		return "", err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return "", nil
 	}
 	var stackSeen [16]bool
 	var seen []bool
@@ -58,30 +56,80 @@ func ConflictingTopLevelKeys(body []byte, names ...string) (string, error) {
 	} else {
 		seen = make([]bool, len(names))
 	}
+	allASCII := true
+	for _, name := range names {
+		if !isASCIIString(name) {
+			allASCII = false
+			break
+		}
+	}
+	i = skipWS(body, i+1)
+	if i >= len(body) {
+		return "", errInvalidJSON
+	}
+	if body[i] == '}' {
+		return "", nil
+	}
 	for {
-		tok, err := dec.Token()
+		if i >= len(body) || body[i] != '"' {
+			return "", errInvalidJSON
+		}
+		keyStart := i
+		keyEnd, complexKey, err := scanJSONString(body, i)
 		if err != nil {
 			return "", err
 		}
-		if d, ok := tok.(json.Delim); ok && d == '}' {
-			return "", nil
-		}
-		key, ok := tok.(string)
-		if !ok {
-			return "", nil
-		}
-		for i, name := range names {
-			if strings.EqualFold(key, name) {
-				if seen[i] {
-					return name, nil
+		rawQuotedKey := body[keyStart:keyEnd]
+		if !complexKey && allASCII {
+			inner := rawQuotedKey[1 : len(rawQuotedKey)-1]
+			for idx, name := range names {
+				if asciiEqualFoldAnyCase(inner, name) {
+					if seen[idx] {
+						return name, nil
+					}
+					seen[idx] = true
+					break
 				}
-				seen[i] = true
-				break
+			}
+		} else {
+			var decoded string
+			if err := json.Unmarshal(rawQuotedKey, &decoded); err != nil {
+				return "", err
+			}
+			for idx, name := range names {
+				if strings.EqualFold(decoded, name) {
+					if seen[idx] {
+						return name, nil
+					}
+					seen[idx] = true
+					break
+				}
 			}
 		}
-		if err := skipJSONValue(dec); err != nil {
+		i = skipWS(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return "", errInvalidJSON
+		}
+		valStart := skipWS(body, i+1)
+		if valStart >= len(body) {
+			return "", errInvalidJSON
+		}
+		valEnd, err := skipJSONValueBytes(body, valStart)
+		if err != nil {
 			return "", err
 		}
+		i = skipWS(body, valEnd)
+		if i >= len(body) {
+			return "", errInvalidJSON
+		}
+		if body[i] == ',' {
+			i = skipWS(body, i+1)
+			continue
+		}
+		if body[i] == '}' {
+			return "", nil
+		}
+		return "", errInvalidJSON
 	}
 }
 
@@ -92,30 +140,19 @@ func ConflictingTopLevelKey(body []byte, name string) (bool, error) {
 	return conflict != "", err
 }
 
-func skipJSONValue(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
+// ExtractModelParsed reads the top-level model field from a pre-scanned JSON payload.
+func ExtractModelParsed(parsed *ParsedJSON) (string, error) {
+	if parsed == nil || (!parsed.isObject && !parsed.isNull) {
+		return "", errInvalidJSONType
 	}
-	if _, ok := tok.(json.Delim); !ok {
-		return nil
+	if parsed.HasConflict(FieldModel) {
+		return "", ErrConflictingModel
 	}
-	depth := 1
-	for depth > 0 {
-		t, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if d, ok := t.(json.Delim); ok {
-			switch d {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-		}
+	raw, ok := parsed.Raw(FieldModel)
+	if !ok {
+		return "", nil
 	}
-	return nil
+	return DecodeJSONString(raw)
 }
 
 // ExtractModel reads the routing field without extracting prompts or request metadata.
@@ -139,7 +176,7 @@ func ExtractModel(path, contentType string, body []byte) (string, error) {
 			if part.FormName() == "model" && part.FileName() == "" {
 				if seenModel {
 					_ = part.Close()
-					return "", ErrConflictingModel
+					return "", conflictingFieldError{field: "model"}
 				}
 				value, err := io.ReadAll(part)
 				_ = part.Close()
@@ -153,16 +190,9 @@ func ExtractModel(path, contentType string, body []byte) (string, error) {
 			_ = part.Close()
 		}
 	}
-	conflict, err := ConflictingTopLevelKey(body, "model")
-	if err != nil {
+	var parsed ParsedJSON
+	if err := ParseJSONInto(body, &parsed); err != nil {
 		return "", err
 	}
-	if conflict {
-		return "", ErrConflictingModel
-	}
-	var value struct {
-		Model string `json:"model"`
-	}
-	err = json.Unmarshal(body, &value)
-	return value.Model, err
+	return ExtractModelParsed(&parsed)
 }

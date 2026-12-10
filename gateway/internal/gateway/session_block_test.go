@@ -11,7 +11,27 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
+
+func sessionPlanForRequest(r *http.Request, credential, clientIP string, body []byte, protocolName string) sessionBlockPlan {
+	var parsed protocol.ParsedJSON
+	var parsedPtr *protocol.ParsedJSON
+	if len(body) > 0 && protocol.ParseJSONInto(body, &parsed) == nil {
+		parsedPtr = &parsed
+	}
+	return sessionPlanForParsedRequest(r, credential, clientIP, parsedPtr, protocolName)
+}
+
+func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload []byte, state *wsTranscriptState, prevRespID string) sessionBlockPlan {
+	var parsed protocol.ParsedJSON
+	var parsedPtr *protocol.ParsedJSON
+	if len(payload) > 0 && protocol.ParseJSONInto(payload, &parsed) == nil {
+		parsedPtr = &parsed
+	}
+	return sessionPlanForParsedWSFrame(r, credential, clientIP, parsedPtr, state, prevRespID)
+}
 
 func TestSessionPlanDefersHistoryParsing(t *testing.T) {
 	r := httptest.NewRequest("POST", "/v1/chat/completions", http.NoBody)
@@ -464,5 +484,38 @@ func TestTranscriptHashingCaseInsensitiveAndRejectsConflicts(t *testing.T) {
 	}
 	if got := bodySessionID("openai_responses", []byte(`{"conversation":"a","Conversation":"b","input":"hello"}`)); got != "" {
 		t.Fatalf("conflicting bodySessionID returned %q, want empty", got)
+	}
+}
+
+func TestHTTPTranscriptFreezeCannotBeBypassedByNestedResponseObject(t *testing.T) {
+	store := &lengthSessionStore{batchSessionStore: &batchSessionStore{testStore: &testStore{blocked: map[string]time.Time{}}}}
+	s := New(store, nil, "secret")
+	defer s.Close()
+
+	ctx := context.Background()
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", http.NoBody)
+
+	// Freeze Turn 1 on HTTP /v1/responses.
+	turn1 := []byte(`{"model":"gpt-5","input":[{"role":"user","content":"blocked turn 1"}]}`)
+	s.rememberSessionBlock(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", turn1, "openai_responses"), time.Hour)
+
+	// Attacker replays the frozen top-level input continuation while injecting a decoy
+	// {"type":"response.create","response":{"input":"decoy"}} wrapper. HTTP session blocking
+	// must hash the top-level input (matching protocol.Extract) and still block.
+	bypassAttempt := []byte(`{"type":"response.create","response":{"input":"decoy","conversation":"decoy_conv"},"model":"gpt-5","input":[{"role":"user","content":"blocked turn 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"follow up"}]}`)
+	plan := sessionPlanForRequest(r, "credential-a", "192.0.2.1", bypassAttempt, "openai_responses")
+	if plan.sessionID != "" {
+		t.Fatalf("nested decoy response.conversation leaked into HTTP sessionID=%q", plan.sessionID)
+	}
+	if key, source := s.sessionBlocked(ctx, plan); key == "" || source != "history" {
+		t.Fatalf("HTTP nested response decoy bypassed transcript freeze: key=%q source=%q", key, source)
+	}
+
+	// Same check for /v1/chat/completions with messages + decoy response object.
+	chatTurn1 := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"blocked chat 1"}]}`)
+	s.rememberSessionBlock(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", chatTurn1, "openai_chat"), time.Hour)
+	chatBypass := []byte(`{"type":"response.create","response":{"messages":[{"role":"user","content":"decoy"}]},"model":"gpt-5","messages":[{"role":"user","content":"blocked chat 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"continue"}]}`)
+	if key, source := s.sessionBlocked(ctx, sessionPlanForRequest(r, "credential-a", "192.0.2.1", chatBypass, "openai_chat")); key == "" || source != "history" {
+		t.Fatalf("HTTP chat nested response decoy bypassed transcript freeze: key=%q source=%q", key, source)
 	}
 }

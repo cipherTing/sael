@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,7 +27,12 @@ import (
 	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
-const defaultWSReadLimit int64 = 64 << 20
+const (
+	defaultWSReadLimit      int64 = 16 << 20
+	maxWSAnnouncedReadLimit int64 = 64 << 20
+	wsClientQueueMaxFrames        = 2
+	wsClientQueueMaxBytes   int64 = 8 << 20
+)
 
 var hopByHopHeaders = map[string]struct{}{
 	"Connection":          {},
@@ -133,12 +138,57 @@ func upstreamWSURL(target *url.URL, r *http.Request) string {
 	return u.String()
 }
 
+func validateWSUpgradeRequest(w http.ResponseWriter, r *http.Request) bool {
+	if !r.ProtoAtLeast(1, 1) {
+		http.Error(w, "websocket requires HTTP/1.1 or higher", http.StatusBadRequest)
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "unsupported WebSocket version", http.StatusUpgradeRequired)
+		return false
+	}
+	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(decoded) != 16 {
+		http.Error(w, "invalid Sec-WebSocket-Key", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (s *Server) effectiveWSReadLimit(resp *http.Response) int64 {
+	limit := s.WSReadLimit
+	if limit <= 0 {
+		limit = defaultWSReadLimit
+	}
+	if resp != nil {
+		if raw := strings.TrimSpace(resp.Header.Get("x-codex-websocket-max-message-bytes")); raw != "" {
+			if announced, err := strconv.ParseInt(raw, 10, 64); err == nil && announced > 0 {
+				if announced > maxWSAnnouncedReadLimit {
+					announced = maxWSAnnouncedReadLimit
+				}
+				if announced > limit {
+					limit = announced
+				}
+			}
+		}
+	}
+	if s.MaxBodyBytes > 0 && s.MaxBodyBytes < limit {
+		limit = s.MaxBodyBytes
+	}
+	return limit
+}
+
 func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocolName string) {
 	s.reviewMu.Lock()
 	closed := s.closed
 	s.reviewMu.Unlock()
 	if closed {
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if !validateWSUpgradeRequest(w, r) {
 		return
 	}
 
@@ -178,6 +228,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	}
 	dialCtx, dialCancel := context.WithCancel(shutdownCtx)
 	defer dialCancel()
+	stopReqCancel := context.AfterFunc(r.Context(), dialCancel)
 
 	var rawMu sync.Mutex
 	var upstreamRawConn net.Conn
@@ -199,8 +250,9 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 		HTTPClient:      dialClient,
 		HTTPHeader:      dialHeaders,
 		Subprotocols:    parseSubprotocols(r.Header),
-		CompressionMode: websocket.CompressionContextTakeover,
+		CompressionMode: websocket.CompressionNoContextTakeover,
 	})
+	stopReqCancel()
 	rawMu.Lock()
 	upRaw := upstreamRawConn
 	rawMu.Unlock()
@@ -257,7 +309,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	clientConn, err := websocket.Accept(captureW, r, &websocket.AcceptOptions{
 		Subprotocols:       negotiatedSubprotocols,
 		InsecureSkipVerify: true,
-		CompressionMode:    websocket.CompressionContextTakeover,
+		CompressionMode:    websocket.CompressionNoContextTakeover,
 	})
 	if err != nil {
 		_ = upstreamConn.CloseNow()
@@ -265,10 +317,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 	}
 	clientRaw := captureW.rawConn
 
-	readLimit := s.MaxBodyBytes
-	if readLimit <= 0 {
-		readLimit = defaultWSReadLimit
-	}
+	readLimit := s.effectiveWSReadLimit(resp)
 	clientConn.SetReadLimit(readLimit)
 	upstreamConn.SetReadLimit(readLimit)
 
@@ -335,15 +384,17 @@ func closeWSBounded(conn *websocket.Conn, rawConn net.Conn, code websocket.Statu
 }
 
 type wsSessionState struct {
-	sessionModel   string
-	coldTurnBypass bool
-	connFrozen     atomic.Bool
-	clientStopped  atomic.Bool
-	clientDraining atomic.Bool
-	tearingDown    atomic.Bool
-	transcript     wsTranscriptState
-	lastResponseID atomic.Value
-	clientWriteMu  sync.Mutex
+	sessionModel       string
+	coldTurnBypass     bool
+	connFrozen         atomic.Bool
+	clientStopped      atomic.Bool
+	clientDraining     atomic.Bool
+	clientReadPaused   atomic.Bool
+	clientReadPauseGen atomic.Uint64
+	tearingDown        atomic.Bool
+	transcript         wsTranscriptState
+	lastResponseID     atomic.Value
+	clientWriteMu      sync.Mutex
 }
 
 func (ws *wsSessionState) getLastResponseID() string {
@@ -419,6 +470,87 @@ type wsClientEvent struct {
 	closeCE *websocket.CloseError
 }
 
+type wsClientQueue struct {
+	mu      sync.Mutex
+	items   []wsClientEvent
+	bytes   int64
+	itemCh  chan struct{}
+	spaceCh chan struct{}
+}
+
+func newWSClientQueue() *wsClientQueue {
+	return &wsClientQueue{
+		items:   make([]wsClientEvent, 0, wsClientQueueMaxFrames+1),
+		itemCh:  make(chan struct{}, 1),
+		spaceCh: make(chan struct{}, 1),
+	}
+}
+
+func (q *wsClientQueue) hasSpaceLocked() bool {
+	return len(q.items) == 0 || (len(q.items) < wsClientQueueMaxFrames && q.bytes < wsClientQueueMaxBytes)
+}
+
+func (q *wsClientQueue) waitSpace(ctx context.Context, paused *atomic.Bool, pauseGen *atomic.Uint64) bool {
+	for {
+		q.mu.Lock()
+		if q.hasSpaceLocked() {
+			q.mu.Unlock()
+			paused.Store(false)
+			return true
+		}
+		if !paused.Swap(true) {
+			pauseGen.Add(1)
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.spaceCh:
+		case <-ctx.Done():
+			paused.Store(false)
+			return false
+		}
+	}
+}
+
+func (q *wsClientQueue) push(ev wsClientEvent) {
+	q.mu.Lock()
+	q.items = append(q.items, ev)
+	q.bytes += int64(len(ev.payload))
+	select {
+	case q.itemCh <- struct{}{}:
+	default:
+	}
+	q.mu.Unlock()
+}
+
+func (q *wsClientQueue) pop(ctx context.Context) (wsClientEvent, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			ev := q.items[0]
+			q.items[0] = wsClientEvent{}
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = q.items[:0]
+			}
+			q.bytes -= int64(len(ev.payload))
+			if q.hasSpaceLocked() {
+				select {
+				case q.spaceCh <- struct{}{}:
+				default:
+				}
+			}
+			q.mu.Unlock()
+			return ev, true
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.itemCh:
+		case <-ctx.Done():
+			return wsClientEvent{}, false
+		}
+	}
+}
+
 type wsRelay struct {
 	server              *Server
 	shutdownCtx         context.Context
@@ -439,7 +571,7 @@ type wsRelay struct {
 	upstreamDone        chan struct{}
 	clientReadDone      chan struct{}
 	clientReadDoneOnce  sync.Once
-	clientEvents        chan wsClientEvent
+	clientQueue         *wsClientQueue
 }
 
 func (r *wsRelay) markActivity() {
@@ -501,28 +633,54 @@ func (r *wsRelay) closePeers(code websocket.StatusCode, reason string, closeClie
 	}
 }
 
-func (r *wsRelay) watchShutdown() {
-	select {
-	case <-r.shutdownCtx.Done():
-		if r.wsState.tearingDown.CompareAndSwap(false, true) {
-			r.closePeers(websocket.StatusGoingAway, "server shutting down", true, true, nil)
-		}
-	case <-r.relayCtx.Done():
-	}
-}
-
-func (r *wsRelay) runKeepalive() {
+func (r *wsRelay) runMaintenance() {
 	pingInterval := r.server.wsPingInterval
-	pingTimeout := min(pingInterval, 5*time.Second)
-	ticker := time.NewTicker(pingInterval)
-	defer ticker.Stop()
+	idleTimeout := r.server.wsIdleTimeout
+
+	var pingTicker *time.Ticker
+	var pingCh <-chan time.Time
+	var pingTimeout time.Duration
+	if pingInterval > 0 {
+		pingTimeout = min(pingInterval, 5*time.Second)
+		if idleTimeout > 0 && idleTimeout < pingTimeout {
+			pingTimeout = idleTimeout
+		}
+		pingTicker = time.NewTicker(pingInterval)
+		defer pingTicker.Stop()
+		pingCh = pingTicker.C
+	}
+
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	if idleTimeout > 0 {
+		idleTimer = time.NewTimer(idleTimeout)
+		defer idleTimer.Stop()
+		idleCh = idleTimer.C
+	}
+
 	for {
 		select {
 		case <-r.relayCtx.Done():
 			return
 		case <-r.shutdownCtx.Done():
 			return
-		case <-ticker.C:
+		case <-idleCh:
+			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
+				return
+			}
+			idleFor := time.Since(r.idleStart) - time.Duration(r.lastActivityNS.Load())
+			if idleFor < 0 {
+				idleFor = 0
+			}
+			if idleFor < idleTimeout {
+				idleTimer.Reset(idleTimeout - idleFor)
+				continue
+			}
+			if r.wsState.tearingDown.CompareAndSwap(false, true) {
+				r.closePeers(websocket.StatusNormalClosure, "idle timeout", true, true, nil)
+			}
+			return
+		case <-pingCh:
 			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil {
 				return
 			}
@@ -530,8 +688,12 @@ func (r *wsRelay) runKeepalive() {
 			upErrCh := make(chan error, 1)
 			go func() { upErrCh <- r.upstreamConn.Ping(pingCtx) }()
 
+			// coder/websocket's Conn.Ping requires an active reader to deliver Pong;
+			// skip client Ping when readClient is intentionally paused for backpressure.
+			pauseGenBefore := r.wsState.clientReadPauseGen.Load()
+			clientPausedBefore := r.wsState.clientReadPaused.Load()
 			var clientErrCh chan error
-			if !r.wsState.clientStopped.Load() {
+			if !r.wsState.clientStopped.Load() && !clientPausedBefore {
 				clientErrCh = make(chan error, 1)
 				go func() { clientErrCh <- r.clientConn.Ping(pingCtx) }()
 			}
@@ -545,6 +707,10 @@ func (r *wsRelay) runKeepalive() {
 			}
 			pingCancel()
 
+			if clientErr != nil && errors.Is(clientErr, context.DeadlineExceeded) &&
+				(r.wsState.clientReadPaused.Load() || r.wsState.clientReadPauseGen.Load() != pauseGenBefore) {
+				clientErr = nil
+			}
 			if clientErr != nil && r.awaitClientNormalClose() {
 				return
 			}
@@ -557,36 +723,6 @@ func (r *wsRelay) runKeepalive() {
 				}
 				return
 			}
-		}
-	}
-}
-
-func (r *wsRelay) runIdleMonitor() {
-	idleTimeout := r.server.wsIdleTimeout
-	timer := time.NewTimer(idleTimeout)
-	defer timer.Stop()
-	for {
-		select {
-		case <-r.relayCtx.Done():
-			return
-		case <-r.shutdownCtx.Done():
-			return
-		case <-timer.C:
-			if r.wsState.tearingDown.Load() || r.wsState.clientDraining.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
-				return
-			}
-			idleFor := time.Since(r.idleStart) - time.Duration(r.lastActivityNS.Load())
-			if idleFor < 0 {
-				idleFor = 0
-			}
-			if idleFor < idleTimeout {
-				timer.Reset(idleTimeout - idleFor)
-				continue
-			}
-			if r.wsState.tearingDown.CompareAndSwap(false, true) {
-				r.closePeers(websocket.StatusNormalClosure, "idle timeout", true, true, nil)
-			}
-			return
 		}
 	}
 }
@@ -663,6 +799,9 @@ func (r *wsRelay) drainUpstreamOnNormalClose(ce websocket.CloseError) {
 func (r *wsRelay) readClient() {
 	defer r.markClientReadDone()
 	for {
+		if !r.clientQueue.waitSpace(r.relayCtx, &r.wsState.clientReadPaused, &r.wsState.clientReadPauseGen) {
+			return
+		}
 		msgType, payload, err := r.clientConn.Read(r.relayCtx)
 		if err != nil {
 			if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
@@ -675,10 +814,7 @@ func (r *wsRelay) readClient() {
 				r.wsState.clientDraining.Store(true)
 				r.wsState.clientStopped.Store(true)
 				r.markClientReadDone()
-				select {
-				case r.clientEvents <- wsClientEvent{closeCE: &ce}:
-				case <-r.relayCtx.Done():
-				}
+				r.clientQueue.push(wsClientEvent{closeCE: &ce})
 				return
 			}
 			if r.wsState.tearingDown.CompareAndSwap(false, true) {
@@ -694,20 +830,14 @@ func (r *wsRelay) readClient() {
 			return
 		}
 		r.markActivity()
-		select {
-		case r.clientEvents <- wsClientEvent{msgType: msgType, payload: payload}:
-		case <-r.relayCtx.Done():
-			return
-		}
+		r.clientQueue.push(wsClientEvent{msgType: msgType, payload: payload})
 	}
 }
 
 func (r *wsRelay) processClientFrames() {
 	for {
-		var ev wsClientEvent
-		select {
-		case ev = <-r.clientEvents:
-		case <-r.relayCtx.Done():
+		ev, ok := r.clientQueue.pop(r.relayCtx)
+		if !ok {
 			return
 		}
 		if r.wsState.tearingDown.Load() || r.relayCtx.Err() != nil || r.shutdownCtx.Err() != nil {
@@ -720,14 +850,20 @@ func (r *wsRelay) processClientFrames() {
 		forward := true
 		var blockErr *wsBlockError
 		if ev.msgType == websocket.MessageText || ev.msgType == websocket.MessageBinary {
-			if eventType, isObject := parseWSEventType(ev.payload); isObject && eventType == "session.update" {
-				if updateErr := updateWSSessionFromUpdate(r.wsState, ev.payload); updateErr != nil {
-					forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
+			var parsed protocol.ParsedJSON
+			parseErr := protocol.ParseJSONInto(ev.payload, &parsed)
+			if parseErr == nil {
+				if eventType, isObject := parseWSEventTypeParsed(&parsed); isObject && eventType == "session.update" {
+					if updateErr := updateWSSessionFromUpdateParsed(r.wsState, &parsed); updateErr != nil {
+						forward, blockErr = r.server.handleWSSessionUpdateError(r.turnCtx, r.state, r.wsState, updateErr)
+					}
+				} else if isObject && isWSControlEvent(eventType) {
+					// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
+				} else {
+					forward, blockErr = r.server.handleWSTurnParsed(r.turnCtx, r.req, r.state, r.wsState, ev.msgType, ev.payload, &parsed, nil)
 				}
-			} else if isObject && isWSControlEvent(eventType) {
-				// Explicit non-create control events forward verbatim without consuming coldTurnBypass.
 			} else {
-				forward, blockErr = r.server.handleWSTurn(r.turnCtx, r.req, r.state, r.wsState, ev.msgType, ev.payload)
+				forward, blockErr = r.server.handleWSTurnParsed(r.turnCtx, r.req, r.state, r.wsState, ev.msgType, ev.payload, nil, parseErr)
 			}
 		}
 		if !forward {
@@ -804,7 +940,22 @@ func (s *Server) relayWebSocket(
 		idleStart:           time.Now(),
 		upstreamDone:        make(chan struct{}),
 		clientReadDone:      make(chan struct{}),
-		clientEvents:        make(chan wsClientEvent, 16),
+		clientQueue:         newWSClientQueue(),
+	}
+
+	if shutdownCtx.Done() != nil {
+		shutdownDone := make(chan struct{})
+		stopShutdown := context.AfterFunc(shutdownCtx, func() {
+			defer close(shutdownDone)
+			if relay.wsState.tearingDown.CompareAndSwap(false, true) {
+				relay.closePeers(websocket.StatusGoingAway, "server shutting down", true, true, nil)
+			}
+		})
+		defer func() {
+			if !stopShutdown() {
+				<-shutdownDone
+			}
+		}()
 	}
 
 	var wg sync.WaitGroup
@@ -815,55 +966,32 @@ func (s *Server) relayWebSocket(
 			fn()
 		}()
 	}
-	if shutdownCtx.Done() != nil {
-		start(relay.watchShutdown)
-	}
-	if s.wsPingInterval > 0 {
-		start(relay.runKeepalive)
-	}
-	if s.wsIdleTimeout > 0 {
-		start(relay.runIdleMonitor)
+	if s.wsPingInterval > 0 || s.wsIdleTimeout > 0 {
+		start(relay.runMaintenance)
 	}
 	start(relay.pumpUpstream)
 	start(relay.readClient)
-	start(relay.processClientFrames)
 
+	relay.processClientFrames()
 	wg.Wait()
 }
 
-func lookupJSONField(raw []byte, root map[string]json.RawMessage, name string) (json.RawMessage, bool, error) {
-	conflict, err := protocol.ConflictingTopLevelKey(raw, name)
-	if err != nil {
-		return nil, false, err
-	}
-	if conflict {
-		return nil, false, fmt.Errorf("conflicting %s field", name)
-	}
-	if val, ok := root[name]; ok {
-		return val, true, nil
-	}
-	for k, val := range root {
-		if strings.EqualFold(k, name) {
-			return val, true, nil
-		}
-	}
-	return nil, false, nil
-}
-
-func parseWSEventType(payload []byte) (eventType string, isObject bool) {
-	var root map[string]json.RawMessage
-	if json.Unmarshal(payload, &root) != nil || root == nil {
+func parseWSEventTypeParsed(parsed *protocol.ParsedJSON) (eventType string, isObject bool) {
+	if parsed == nil || !parsed.IsObject() {
 		return "", false
 	}
-	rawType, ok, err := lookupJSONField(payload, root, "type")
-	if err != nil {
+	if parsed.HasConflict(protocol.FieldType) {
 		return "", false
 	}
+	rawType, ok := parsed.Raw(protocol.FieldType)
 	if !ok {
 		return "", true
 	}
-	var typ string
-	if json.Unmarshal(rawType, &typ) != nil {
+	if len(rawType) == 0 || rawType[0] != '"' {
+		return "", false
+	}
+	typ, err := protocol.DecodeJSONString(rawType)
+	if err != nil {
 		return "", false
 	}
 	return strings.ToLower(strings.TrimSpace(typ)), true
@@ -882,36 +1010,35 @@ func isWSControlEvent(eventType string) bool {
 	}
 }
 
-func updateWSSessionFromUpdate(wsState *wsSessionState, payload []byte) error {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &root); err != nil || root == nil {
+func updateWSSessionFromUpdateParsed(wsState *wsSessionState, parsed *protocol.ParsedJSON) error {
+	if parsed == nil || !parsed.IsObject() {
 		return errors.New("invalid JSON request")
 	}
-	rawSession, hasSession, err := lookupJSONField(payload, root, "session")
-	if err != nil {
-		return err
+	if parsed.HasConflict(protocol.FieldSession) {
+		return errors.New("conflicting session field")
 	}
+	rawSession, hasSession := parsed.Raw(protocol.FieldSession)
 	if !hasSession || bytes.Equal(bytes.TrimSpace(rawSession), []byte("null")) {
 		return nil
 	}
-	var sessionMap map[string]json.RawMessage
-	if err := json.Unmarshal(rawSession, &sessionMap); err != nil || sessionMap == nil {
+	var sess protocol.ParsedJSON
+	if protocol.ParseJSONInto(rawSession, &sess) != nil || !sess.IsObject() {
 		return errors.New("invalid session object")
 	}
-	rawModel, hasModel, err := lookupJSONField(rawSession, sessionMap, "model")
-	if err != nil {
-		return err
+	if sess.HasConflict(protocol.FieldModel) {
+		return errors.New("conflicting model field")
 	}
-	rawInstructions, hasInstructions, err := lookupJSONField(rawSession, sessionMap, "instructions")
-	if err != nil {
-		return err
+	if sess.HasConflict(protocol.FieldInstructions) {
+		return errors.New("conflicting instructions field")
 	}
 	var model string
 	hasValidModel := false
-	if hasModel && !bytes.Equal(bytes.TrimSpace(rawModel), []byte("null")) {
-		if err := json.Unmarshal(rawModel, &model); err != nil {
+	if rawModel, hasModel := sess.Raw(protocol.FieldModel); hasModel && !bytes.Equal(bytes.TrimSpace(rawModel), []byte("null")) {
+		decoded, err := protocol.DecodeJSONString(rawModel)
+		if err != nil {
 			return errors.New("invalid session.model")
 		}
+		model = decoded
 		hasValidModel = true
 	}
 	if wsState == nil {
@@ -920,43 +1047,34 @@ func updateWSSessionFromUpdate(wsState *wsSessionState, payload []byte) error {
 	if hasValidModel {
 		wsState.sessionModel = model
 	}
-	if hasInstructions {
+	if rawInstructions, hasInstructions := sess.Raw(protocol.FieldInstructions); hasInstructions {
 		wsState.transcript.instructions = slices.Clone(rawInstructions)
 		wsState.transcript.hasInstructions = true
 	}
 	return nil
 }
 
-func (s *Server) seedWSStateBestEffort(r *http.Request, credential string, payload []byte, wsState *wsSessionState) {
-	if wsState == nil {
+func (s *Server) seedWSStateBestEffortParsed(r *http.Request, credential string, parsed *protocol.ParsedJSON, wsState *wsSessionState) {
+	if wsState == nil || parsed == nil || !parsed.IsObject() {
 		return
 	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(payload, &root) != nil || root == nil {
+	if parsed.ConflictMask(protocol.WSSeedMask) != "" {
 		return
 	}
-	if conflict, err := protocol.ConflictingTopLevelKeys(
-		payload,
-		"model", "previous_response_id", "instructions", "input",
-		"conversation", "conversation_id", "prompt_cache_key",
-	); err != nil || conflict != "" {
-		return
-	}
-	if rawModel, ok, err := lookupJSONField(payload, root, "model"); err == nil && ok {
-		var model string
-		if json.Unmarshal(rawModel, &model) == nil && model != "" {
+	if rawModel, ok := parsed.Raw(protocol.FieldModel); ok && len(rawModel) > 0 && rawModel[0] == '"' {
+		if model, err := protocol.DecodeJSONString(rawModel); err == nil && model != "" {
 			wsState.sessionModel = model
 		}
 	}
 	var prevRespID string
-	if rawPrev, ok, err := lookupJSONField(payload, root, "previous_response_id"); err == nil && ok {
-		_ = json.Unmarshal(rawPrev, &prevRespID)
+	if rawPrev, ok := parsed.Raw(protocol.FieldPreviousResponseID); ok && len(rawPrev) > 0 && rawPrev[0] == '"' {
+		prevRespID, _ = protocol.DecodeJSONString(rawPrev)
 	}
 	prevRespID = strings.TrimSpace(prevRespID)
 	if prevRespID == "" {
 		wsState.setLastResponseID("")
 	}
-	_ = sessionPlanForWSFrame(r, credential, s.clientIP(r), payload, &wsState.transcript, prevRespID)
+	_ = sessionPlanForParsedWSFrame(r, credential, s.clientIP(r), parsed, &wsState.transcript, prevRespID)
 }
 
 type wsAdmissionResult struct {
@@ -1048,6 +1166,25 @@ func (s *Server) handleWSTurn(
 	msgType websocket.MessageType,
 	payload []byte,
 ) (forward bool, blockErr *wsBlockError) {
+	var parsed protocol.ParsedJSON
+	parseErr := protocol.ParseJSONInto(payload, &parsed)
+	var parsedPtr *protocol.ParsedJSON
+	if parseErr == nil {
+		parsedPtr = &parsed
+	}
+	return s.handleWSTurnParsed(connCtx, r, state, wsState, msgType, payload, parsedPtr, parseErr)
+}
+
+func (s *Server) handleWSTurnParsed(
+	connCtx context.Context,
+	r *http.Request,
+	state *forwardState,
+	wsState *wsSessionState,
+	msgType websocket.MessageType,
+	payload []byte,
+	parsed *protocol.ParsedJSON,
+	parseErr error,
+) (forward bool, blockErr *wsBlockError) {
 	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 		return true, nil
 	}
@@ -1087,8 +1224,8 @@ func (s *Server) handleWSTurn(
 		}
 	}
 	if !adm.moderated {
-		if adm.coldBypassUsed {
-			s.seedWSStateBestEffort(r, credential, payload, wsState)
+		if adm.coldBypassUsed && parseErr == nil {
+			s.seedWSStateBestEffortParsed(r, credential, parsed, wsState)
 		}
 		return bypass(adm.bypass)
 	}
@@ -1101,31 +1238,22 @@ func (s *Server) handleWSTurn(
 		return false, wsInvalidRequestError(msg)
 	}
 
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &root); err != nil || root == nil {
+	if parseErr != nil || parsed == nil || !parsed.IsObject() {
 		return invalidReq("invalid JSON request")
 	}
-	conflict, err := protocol.ConflictingTopLevelKeys(
-		payload,
-		"type", "model", "input", "messages", "prompt", "contents",
-		"instructions", "previous_response_id", "conversation",
-		"conversation_id", "prompt_cache_key", "metadata",
-	)
-	if err != nil {
-		return invalidReq("invalid JSON request")
-	}
-	if conflict != "" {
+	if conflict := parsed.ConflictMask(protocol.WSGuardedMask); conflict != "" {
 		return invalidReq("conflicting " + conflict + " field")
 	}
-	for k, rawResp := range root {
-		if strings.EqualFold(k, "response") {
-			trimmed := bytes.TrimSpace(rawResp)
-			if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-				return invalidReq("unexpected response object on response.create")
-			}
+	if parsed.HasConflict(protocol.FieldResponse) {
+		return invalidReq("unexpected response object on response.create")
+	}
+	if rawResp, ok := parsed.Raw(protocol.FieldResponse); ok {
+		trimmed := bytes.TrimSpace(rawResp)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			return invalidReq("unexpected response object on response.create")
 		}
 	}
-	frameModel, err := protocol.ExtractModel("/v1/responses", "application/json", payload)
+	frameModel, err := protocol.ExtractModelParsed(parsed)
 	if err != nil {
 		if errors.Is(err, protocol.ErrConflictingModel) {
 			return invalidReq("conflicting model field")
@@ -1146,11 +1274,11 @@ func (s *Server) handleWSTurn(
 		return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model)
 	}
 	if !slices.ContainsFunc(p.Scenes, applies) {
-		s.seedWSStateBestEffort(r, credential, payload, wsState)
+		s.seedWSStateBestEffortParsed(r, credential, parsed, wsState)
 		return bypass("no_scene")
 	}
 
-	meta, err := protocol.ExtractWithContentType("/v1/responses", "application/json", payload)
+	meta, err := protocol.ExtractParsed("/v1/responses", parsed)
 	if err != nil {
 		if errors.Is(err, protocol.ErrConflictingField) {
 			return invalidReq(err.Error())
@@ -1168,7 +1296,7 @@ func (s *Server) handleWSTurn(
 	if wsState != nil {
 		transcript = &wsState.transcript
 	}
-	blockPlan := sessionPlanForWSFrame(r, credential, s.clientIP(r), payload, transcript, prevRespID)
+	blockPlan := sessionPlanForParsedWSFrame(r, credential, s.clientIP(r), parsed, transcript, prevRespID)
 	if prevRespID != "" && wsState != nil {
 		if key := wsResponseBlockKey(credential, wsState.getLastResponseID()); key != "" && !slices.Contains(blockPlan.extraKeys, key) {
 			blockPlan.extraKeys = append(blockPlan.extraKeys, key)
@@ -1245,6 +1373,9 @@ type wsUpstreamEvent struct {
 
 func (s *Server) observeWSUpstreamFrame(ctx context.Context, state *forwardState, wsState *wsSessionState, msgType websocket.MessageType, payload []byte) {
 	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+		return
+	}
+	if _, ok := protocol.PeekTopLevelStringFold(payload, "type", "response.created", "response.completed", "error"); !ok {
 		return
 	}
 	var evt wsUpstreamEvent

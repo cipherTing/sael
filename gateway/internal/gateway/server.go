@@ -47,6 +47,7 @@ type configuredClassifier interface {
 // Event records one hit or classifier failure.
 type Event struct {
 	sessionPlan     *sessionBlockPlan
+	previewChars    *int
 	ContentType     string              `json:"content_type,omitempty"`
 	RequestBytes    int64               `json:"request_bytes,omitempty"`
 	ExecutionMode   policy.ReviewMode   `json:"execution_mode,omitempty"`
@@ -200,6 +201,7 @@ type Server struct {
 	ReviewCache            ReviewCache
 	Security               SecurityStore
 	MaxBodyBytes           int64
+	WSReadLimit            int64
 	reviewAPIActive        atomic.Int64
 	reviewMu               sync.Mutex
 	reviewWG               sync.WaitGroup
@@ -247,6 +249,7 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 		Store:                  store,
 		Security:               security,
 		MaxBodyBytes:           256 << 20,
+		WSReadLimit:            defaultWSReadLimit,
 		AsyncReviewConcurrency: 256,
 		reviewContext:          ctx,
 		reviewCancel:           cancel,
@@ -412,7 +415,7 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		bypass("untrusted_key")
 		return
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r.Body, r.ContentLength, s.MaxBodyBytes)
 	if err != nil {
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
@@ -421,7 +424,62 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	model, err := protocol.ExtractModel(r.URL.Path, r.Header.Get("Content-Type"), body)
+	contentType := r.Header.Get("Content-Type")
+	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
+		(r.URL.Path == "/v1/images/edits" || r.URL.Path == "/v1/images/variations")
+	credential := ""
+	if state != nil {
+		credential = state.key
+	}
+	var (
+		parsed    protocol.ParsedJSON
+		model     string
+		meta      protocol.Request
+		blockPlan sessionBlockPlan
+	)
+	if isMultipartImages {
+		model, err = protocol.ExtractModel(r.URL.Path, contentType, body)
+		if err != nil {
+			count.Outcome = "invalid_json"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			http.Error(w, "invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		count.Model = model
+		applies := func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model) }
+		if !slices.ContainsFunc(p.Scenes, applies) {
+			bypass("no_scene")
+			return
+		}
+		meta, err = protocol.ExtractWithContentType(r.URL.Path, contentType, body)
+		if err != nil {
+			count.Outcome = "invalid_json"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			http.Error(w, "invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), nil, meta.Protocol)
+		res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
+		if res.canceled {
+			return
+		}
+		if res.blocked {
+			writeBlock(w, meta.Protocol, requestID, res.blockMessage)
+			return
+		}
+		s.forward(w, r)
+		return
+	}
+	if err := protocol.ParseJSONInto(body, &parsed); err != nil {
+		count.Outcome = "invalid_json"
+		s.observeIngress(r.Context(), count)
+		s.recordCount(count)
+		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		return
+	}
+	model, err = protocol.ExtractModelParsed(&parsed)
 	if err != nil {
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
@@ -435,7 +493,7 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		bypass("no_scene")
 		return
 	}
-	meta, err := protocol.ExtractWithContentType(r.URL.Path, r.Header.Get("Content-Type"), body)
+	meta, err = protocol.ExtractParsed(r.URL.Path, &parsed)
 	if err != nil {
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
@@ -443,12 +501,8 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON request", http.StatusBadRequest)
 		return
 	}
-	credential := ""
-	if state != nil {
-		credential = state.key
-	}
-	blockPlan := sessionPlanForRequest(r, credential, s.clientIP(r), body, meta.Protocol)
-	res := s.evaluateTurn(r.Context(), r, requestID, r.Header.Get("Content-Type"), r.ContentLength, p, state, meta, count, blockPlan, applies)
+	blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), &parsed, meta.Protocol)
+	res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
 	if res.canceled {
 		return
 	}
@@ -610,9 +664,7 @@ func (s *Server) baseEvent(r *http.Request, requestID, contentType string, reque
 	if event.SessionID == "" {
 		event.SessionID = meta.SessionID
 	}
-	if p.PreviewChars != nil {
-		event.TextPreview = preview(meta.Text, *p.PreviewChars)
-	}
+	event.previewChars = p.PreviewChars
 	return event
 }
 
@@ -645,8 +697,13 @@ func (s *Server) writeEvent(ctx context.Context, e Event) {
 			e.SessionSource, e.SessionRef = "history", shortSessionRef(transcript.exact)
 		}
 	}
+	previewChars := e.previewChars
 	e.sessionPlan = nil
+	e.previewChars = nil
 	e.Redact()
+	if e.TextPreview == "" && previewChars != nil && *previewChars > 0 {
+		e.TextPreview = truncateRunes(strings.TrimSpace(e.Text), *previewChars)
+	}
 	if err := s.Store.WriteEvent(ctx, e); err != nil {
 		slog.Error("record event failed", "error", err, "request_id", e.RequestID)
 	}
@@ -664,12 +721,56 @@ func preview(text string, length int) string {
 	if length <= 0 {
 		return ""
 	}
-	text = privacy.RedactText(text)
-	r := []rune(strings.TrimSpace(text))
-	if len(r) > length {
-		r = r[:length]
+	return truncateRunes(strings.TrimSpace(privacy.RedactText(text)), length)
+}
+
+func truncateRunes(text string, length int) string {
+	if length <= 0 || text == "" {
+		return ""
 	}
-	return string(r)
+	count := 0
+	for i := range text {
+		if count == length {
+			return strings.Clone(text[:i])
+		}
+		count++
+	}
+	return text
+}
+
+func readRequestBody(body io.Reader, contentLength, maxBodyBytes int64) ([]byte, error) {
+	const maxPrealloc = 1 << 20
+	if contentLength <= 0 {
+		return io.ReadAll(body)
+	}
+	initial := contentLength
+	if maxBodyBytes > 0 && initial > maxBodyBytes+1 {
+		initial = maxBodyBytes + 1
+	}
+	if initial > maxPrealloc {
+		initial = maxPrealloc
+	}
+	buf := make([]byte, 0, initial+1)
+	for {
+		if len(buf) == cap(buf) {
+			// Grow cleanly if actual body exceeds initial Content-Length or maxPrealloc.
+			nextCap := cap(buf) * 2
+			if nextCap < 512 {
+				nextCap = 512
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
 }
 
 func requestHeader(r *http.Request, keys ...string) string {

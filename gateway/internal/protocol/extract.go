@@ -106,70 +106,108 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 	if !Supported(path) {
 		return Request{}, ErrUnsupported
 	}
-	var root struct {
-		Model    string          `json:"model"`
-		Prompt   string          `json:"prompt"`
-		Metadata json.RawMessage `json:"metadata"`
-		Stream   bool            `json:"stream"`
-		Messages json.RawMessage `json:"messages"`
-		Input    json.RawMessage `json:"input"`
-		Contents json.RawMessage `json:"contents"`
-	}
 	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
 		(path == "/v1/images/edits" || path == "/v1/images/variations")
-	var params Parameters
-	if !isMultipartImages {
-		conflict, err := ConflictingTopLevelKeys(body, guardedTopLevelKeys...)
+	if isMultipartImages {
+		out := Request{Protocol: Name(path), HasNonText: true}
+		model, prompt, stream, parameters, err := multipartImageFields(contentType, body)
 		if err != nil {
 			return Request{}, err
 		}
-		if conflict != "" {
-			return Request{}, conflictingFieldError{field: conflict}
+		out.Model = model
+		out.Text = prompt
+		out.Stream = stream
+		out.Parameters = parameters
+		if path == "/v1/images/variations" {
+			out.Text = ""
 		}
-		if err := json.Unmarshal(body, &root); err != nil {
+		return out, nil
+	}
+	var parsed ParsedJSON
+	if err := ParseJSONInto(body, &parsed); err != nil {
+		return Request{}, err
+	}
+	return ExtractParsed(path, &parsed)
+}
+
+// ExtractParsed extracts the current user text and request parameters from a
+// pre-scanned JSON payload without rescanning or re-unmarshaling the full body.
+func ExtractParsed(path string, parsed *ParsedJSON) (Request, error) {
+	if !Supported(path) {
+		return Request{}, ErrUnsupported
+	}
+	if parsed == nil || (!parsed.isObject && !parsed.isNull) {
+		return Request{}, errInvalidJSONType
+	}
+	if conflict := parsed.ConflictMask(HTTPGuardedMask); conflict != "" {
+		return Request{}, conflictingFieldError{field: conflict}
+	}
+	var model, prompt string
+	var stream bool
+	if raw, ok := parsed.Raw(FieldModel); ok {
+		var err error
+		model, err = DecodeJSONString(raw)
+		if err != nil {
 			return Request{}, err
 		}
-		params = extractParameters(path, body)
 	}
-	out := Request{Model: root.Model, Stream: root.Stream, Protocol: Name(path), Parameters: params}
+	if raw, ok := parsed.Raw(FieldPrompt); ok {
+		var err error
+		prompt, err = DecodeJSONString(raw)
+		if err != nil {
+			return Request{}, err
+		}
+	}
+	if raw, ok := parsed.Raw(FieldStream); ok {
+		var err error
+		stream, err = decodeJSONBool(raw)
+		if err != nil {
+			return Request{}, err
+		}
+	}
+	out := Request{
+		Model:      model,
+		Stream:     stream,
+		Protocol:   Name(path),
+		Parameters: extractParametersParsed(path, parsed),
+	}
 	switch path {
 	case "/v1/chat/completions":
-		out.Text, out.HasNonText = lastMessage(root.Messages, "text")
+		if raw, ok := parsed.Raw(FieldMessages); ok {
+			out.Text, out.HasNonText = lastMessage(raw, "text")
+		}
 	case "/v1/responses":
-		if len(root.Input) > 0 && root.Input[0] == '"' {
-			_ = json.Unmarshal(root.Input, &out.Text)
-			out.Text = strings.TrimSpace(out.Text)
-		} else {
-			out.Text, out.HasNonText = lastResponsesInput(root.Input)
+		if raw, ok := parsed.Raw(FieldInput); ok {
+			if len(raw) > 0 && raw[0] == '"' {
+				if text, err := DecodeJSONString(raw); err == nil {
+					out.Text = strings.TrimSpace(text)
+				}
+			} else {
+				out.Text, out.HasNonText = lastResponsesInput(raw)
+			}
 		}
 	case "/v1/messages":
-		out.SessionID = AnthropicSessionID(root.Metadata)
-		out.Text, out.HasNonText = lastAnthropicUserMessage(root.Messages)
+		if raw, ok := parsed.Raw(FieldMetadata); ok {
+			out.SessionID = AnthropicSessionID(raw)
+		}
+		if raw, ok := parsed.Raw(FieldMessages); ok {
+			out.Text, out.HasNonText = lastAnthropicUserMessage(raw)
+		}
 	case "/v1/images/generations":
-		out.Text = strings.TrimSpace(root.Prompt)
+		out.Text = strings.TrimSpace(prompt)
 		out.HasNonText = false
 	case "/v1/images/edits", "/v1/images/variations":
 		out.HasNonText = true
-		out.Text = strings.TrimSpace(root.Prompt)
-		if isMultipartImages {
-			model, prompt, stream, parameters, err := multipartImageFields(contentType, body)
-			if err != nil {
-				return Request{}, err
-			}
-			if model != "" {
-				out.Model = model
-			}
-			out.Text = prompt
-			out.Stream = stream
-			out.Parameters = parameters
-		}
+		out.Text = strings.TrimSpace(prompt)
 		if path == "/v1/images/variations" {
 			out.Text = ""
 		}
 	default:
 		out.Model = geminiModel(path)
 		out.Stream = strings.HasSuffix(path, ":streamGenerateContent")
-		out.Text, out.HasNonText = lastGeminiContent(root.Contents)
+		if raw, ok := parsed.Raw(FieldContents); ok {
+			out.Text, out.HasNonText = lastGeminiContent(raw)
+		}
 	}
 	return out, nil
 }
@@ -207,7 +245,7 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 		switch name {
 		case "model":
 			if seenModel {
-				return "", "", false, options, ErrConflictingModel
+				return "", "", false, options, conflictingFieldError{field: "model"}
 			}
 			seenModel = true
 			model = strings.TrimSpace(value)
@@ -249,14 +287,17 @@ func geminiModel(path string) string {
 }
 
 func lastMessage(raw json.RawMessage, textType string) (string, bool) {
-	var messages []struct {
+	lastRaw, ok := lastArrayElement(raw)
+	if !ok {
+		return "", false
+	}
+	var last struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
 	}
-	if json.Unmarshal(raw, &messages) != nil || len(messages) == 0 {
+	if json.Unmarshal(lastRaw, &last) != nil {
 		return "", false
 	}
-	last := messages[len(messages)-1]
 	if !strings.EqualFold(strings.TrimSpace(last.Role), "user") {
 		return "", false
 	}
@@ -269,16 +310,16 @@ func lastMessage(raw json.RawMessage, textType string) (string, bool) {
 // reasoning items are not searched past, so a continuation cannot re-submit an
 // earlier user prompt for review.
 func lastResponsesInput(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := trimJSONWS(raw)
 	if len(trimmed) == 0 {
 		return "", false
 	}
 	if trimmed[0] == '[' {
-		var items []json.RawMessage
-		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+		lastRaw, ok := lastArrayElement(trimmed)
+		if !ok {
 			return "", false
 		}
-		return responsesItemContent(items[len(items)-1])
+		return responsesItemContent(lastRaw)
 	}
 	if trimmed[0] == '{' {
 		return responsesItemContent(trimmed)
@@ -388,34 +429,60 @@ func responsesContent(raw json.RawMessage) (string, bool) {
 // message to be user. An assistant or tool turn still makes this request
 // ineligible for review.
 func lastAnthropicUserMessage(raw json.RawMessage) (string, bool) {
-	var messages []struct {
+	lastRaw, ok := lastArrayElement(raw)
+	if !ok {
+		return "", false
+	}
+	type anthropicMessage struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
 	}
-	if json.Unmarshal(raw, &messages) != nil || len(messages) == 0 {
+	var last anthropicMessage
+	if json.Unmarshal(lastRaw, &last) != nil {
 		return "", false
 	}
-	last := len(messages) - 1
-	for last >= 0 && strings.EqualFold(strings.TrimSpace(messages[last].Role), "system") {
-		last--
+	if !strings.EqualFold(strings.TrimSpace(last.Role), "system") {
+		if !strings.EqualFold(strings.TrimSpace(last.Role), "user") {
+			return "", false
+		}
+		return messageContent(last.Content, "text")
 	}
-	if last < 0 || !strings.EqualFold(strings.TrimSpace(messages[last].Role), "user") {
+	// Rare slow path: trailing system entries present. Scan zero-copy spans and
+	// walk backwards past only trailing system entries.
+	spans, ok := arrayElementSpans(raw)
+	if !ok || len(spans) == 0 {
 		return "", false
 	}
-	return messageContent(messages[last].Content, "text")
+	for i := len(spans) - 2; i >= 0; i-- {
+		var msg anthropicMessage
+		if json.Unmarshal(raw[spans[i].start:spans[i].end], &msg) != nil {
+			return "", false
+		}
+		role := strings.TrimSpace(msg.Role)
+		if strings.EqualFold(role, "system") {
+			continue
+		}
+		if !strings.EqualFold(role, "user") {
+			return "", false
+		}
+		return messageContent(msg.Content, "text")
+	}
+	return "", false
 }
 
 func messageContent(raw json.RawMessage, textType string) (string, bool) {
-	if len(raw) > 0 && raw[0] == '"' {
-		var text string
-		_ = json.Unmarshal(raw, &text)
-		return strings.TrimSpace(text), false
+	trimmed := trimJSONWS(raw)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		if text, err := DecodeJSONString(trimmed); err == nil {
+			return strings.TrimSpace(text), false
+		}
+		return "", false
 	}
 	var parts []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(raw, &parts) != nil {
+	if json.Unmarshal(trimmed, &parts) != nil {
 		return "", false
 	}
 	texts := make([]string, 0, len(parts))
@@ -434,14 +501,17 @@ func messageContent(raw json.RawMessage, textType string) (string, bool) {
 }
 
 func lastGeminiContent(raw json.RawMessage) (string, bool) {
-	var contents []struct {
+	lastRaw, ok := lastArrayElement(raw)
+	if !ok {
+		return "", false
+	}
+	var last struct {
 		Role  string            `json:"role"`
 		Parts []json.RawMessage `json:"parts"`
 	}
-	if json.Unmarshal(raw, &contents) != nil || len(contents) == 0 {
+	if json.Unmarshal(lastRaw, &last) != nil {
 		return "", false
 	}
-	last := contents[len(contents)-1]
 	role := strings.ToLower(strings.TrimSpace(last.Role))
 	if role != "" && role != "user" {
 		return "", false

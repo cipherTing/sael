@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3558,5 +3559,319 @@ func TestWSUpstreamFrameTypeNormalization(t *testing.T) {
 	s.observeWSUpstreamFrame(context.Background(), state, wsState, websocket.MessageText, []byte(`{"type":" Error ","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}`))
 	if trusted, err := st.TrustedKey(context.Background(), "cred-norm", time.Hour); err != nil || trusted {
 		t.Fatalf("normalized error frame failed to revoke key: trusted=%v err=%v", trusted, err)
+	}
+}
+
+func TestWSReadLimitDecoupledFromHTTPMaxBodyBytes(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	if s.WSReadLimit != defaultWSReadLimit || defaultWSReadLimit != 16<<20 {
+		t.Fatalf("default WSReadLimit=%d, want 16 MiB (%d)", s.WSReadLimit, 16<<20)
+	}
+	// Default 256 MiB HTTP MaxBodyBytes must NOT expand WS read limit beyond 16 MiB.
+	if got := s.effectiveWSReadLimit(nil); got != 16<<20 {
+		t.Fatalf("effectiveWSReadLimit(nil)=%d, want 16 MiB", got)
+	}
+	// Upstream x-codex-websocket-max-message-bytes can raise up to 64 MiB ceiling, never above.
+	if got := s.effectiveWSReadLimit(&http.Response{Header: http.Header{"X-Codex-Websocket-Max-Message-Bytes": {"33554432"}}}); got != 32<<20 {
+		t.Fatalf("effectiveWSReadLimit(32MiB)=%d, want 32 MiB", got)
+	}
+	if got := s.effectiveWSReadLimit(&http.Response{Header: http.Header{"X-Codex-Websocket-Max-Message-Bytes": {"536870912"}}}); got != maxWSAnnouncedReadLimit {
+		t.Fatalf("effectiveWSReadLimit(512MiB)=%d, want capped %d", got, maxWSAnnouncedReadLimit)
+	}
+	// A smaller HTTP MaxBodyBytes still acts as an upper bound.
+	s.MaxBodyBytes = 4 << 20
+	if got := s.effectiveWSReadLimit(&http.Response{Header: http.Header{"X-Codex-Websocket-Max-Message-Bytes": {"33554432"}}}); got != 4<<20 {
+		t.Fatalf("effectiveWSReadLimit with smaller MaxBodyBytes=%d, want 4 MiB", got)
+	}
+
+	// End-to-end enforcement: frame exceeding WSReadLimit is rejected before reaching upstream.
+	var received atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		c.SetReadLimit(1 << 20)
+		for {
+			if _, _, err := c.Read(r.Context()); err != nil {
+				return
+			}
+			received.Add(1)
+		}
+	}))
+	defer up.Close()
+
+	fp := CredentialFingerprint(up.URL, "ws-limit-key")
+	st2 := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{fp: true},
+	}
+	s2 := New(st2, &wsSyncClassifier{}, "secret")
+	defer s2.Close()
+	s2.MaxBodyBytes = 256 << 20
+	s2.WSReadLimit = 1024 // Tight WS limit while HTTP MaxBodyBytes stays 256 MiB.
+
+	gw := httptest.NewServer(s2)
+	defer gw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer ws-limit-key"}},
+	})
+	defer conn.CloseNow()
+
+	oversized := `{"type":"response.create","input":"` + strings.Repeat("x", 2048) + `"}`
+	_ = conn.Write(ctx, websocket.MessageText, []byte(oversized))
+	_, _, err := conn.Read(ctx)
+	if err == nil {
+		t.Fatal("expected oversized frame to close connection")
+	}
+	if received.Load() != 0 {
+		t.Fatalf("oversized frame reached upstream (%d frames)", received.Load())
+	}
+}
+
+func TestWSClientQueueBackpressureAndKeepaliveSurvival(t *testing.T) {
+	// Unit check: byte budget allows a single large frame when empty (no deadlock)
+	// and blocks subsequent reads until popped.
+	q := newWSClientQueue()
+	var paused atomic.Bool
+	var pauseGen atomic.Uint64
+	if !q.waitSpace(context.Background(), &paused, &pauseGen) || paused.Load() {
+		t.Fatal("empty queue unexpectedly paused")
+	}
+	q.push(wsClientEvent{msgType: websocket.MessageText, payload: make([]byte, wsClientQueueMaxBytes+1024)})
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer waitCancel()
+	if q.waitSpace(waitCtx, &paused, &pauseGen) {
+		t.Fatal("byte-full queue unexpectedly granted space")
+	}
+	if pauseGen.Load() == 0 {
+		t.Fatal("pauseGen was not incremented when entering backpressure")
+	}
+	ev, ok := q.pop(context.Background())
+	if !ok || len(ev.payload) != int(wsClientQueueMaxBytes+1024) {
+		t.Fatalf("pop failed: ok=%v len=%d", ok, len(ev.payload))
+	}
+	if !q.waitSpace(context.Background(), &paused, &pauseGen) || paused.Load() {
+		t.Fatal("emptied queue did not release backpressure")
+	}
+
+	// Integration check: pipelining more than wsClientQueueMaxFrames during a slow blocking review
+	// triggers readClient backpressure without runMaintenance falsely dropping the connection on Ping timeout.
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := c.Write(r.Context(), typ, data); err != nil {
+				return
+			}
+		}
+	}))
+	defer up.Close()
+
+	var calls atomic.Int32
+	slowCls := &wsSyncClassifier{fn: func(_ string) ([]policy.Answer, error) {
+		if calls.Add(1) == 1 {
+			time.Sleep(110 * time.Millisecond)
+		}
+		return fullAnswers(nil), nil
+	}}
+	fp := CredentialFingerprint(up.URL, "ws-backpressure-key")
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{fp: true},
+	}
+	s := New(st, slowCls, "secret")
+	defer s.Close()
+	s.wsPingInterval = 20 * time.Millisecond
+	s.wsIdleTimeout = 0
+
+	gw := httptest.NewServer(s)
+	defer gw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer ws-backpressure-key"}},
+	})
+	defer conn.CloseNow()
+
+	// Pipeline 4 frames immediately (1 in-flight + 2 queued + 1 held in TCP buffer under backpressure).
+	for i := 0; i < 4; i++ {
+		msg := `{"type":"response.create","input":"pipelined-` + strconv.Itoa(i) + `"}`
+		if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read %d failed under backpressure+keepalive: %v", i, err)
+		}
+		if !strings.Contains(string(data), "pipelined-"+strconv.Itoa(i)) {
+			t.Fatalf("read %d got %q", i, string(data))
+		}
+	}
+}
+
+func TestWSPreDialRFC6455ValidationRejectsBeforeUpstreamAndLearnCredential(t *testing.T) {
+	var upstreamHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err == nil {
+			_ = c.CloseNow()
+		}
+	}))
+	defer up.Close()
+
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	cases := []struct {
+		name       string
+		version    string
+		key        string
+		wantStatus int
+	}{
+		{"missing_version", "", "dGhlIHNhbXBsZSBub25jZQ==", http.StatusUpgradeRequired},
+		{"wrong_version", "8", "dGhlIHNhbXBsZSBub25jZQ==", http.StatusUpgradeRequired},
+		{"bad_base64_key", "13", "not-valid-base64!!!", http.StatusBadRequest},
+		{"wrong_length_key", "13", "c2hvcnQ=", http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+			req.Header.Set("Authorization", "Bearer cold-invalid-ws-key")
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			if tc.version != "" {
+				req.Header.Set("Sec-WebSocket-Version", tc.version)
+			}
+			req.Header.Set("Sec-WebSocket-Key", tc.key)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (body=%q)", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.wantStatus == http.StatusUpgradeRequired && w.Header().Get("Sec-WebSocket-Version") != "13" {
+				t.Fatalf("426 response missing Sec-WebSocket-Version: 13 header")
+			}
+		})
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("malformed WS upgrades dialed upstream %d times, want 0", upstreamHits.Load())
+	}
+	fp := CredentialFingerprint(up.URL, "cold-invalid-ws-key")
+	if trusted, err := st.TrustedKey(context.Background(), fp, time.Hour); err != nil || trusted {
+		t.Fatalf("malformed WS upgrade learned credential: trusted=%v err=%v", trusted, err)
+	}
+}
+
+func TestWSDialCancelsOnClientDisconnect(t *testing.T) {
+	dialStarted := make(chan struct{})
+	dialCanceled := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(dialStarted)
+		<-r.Context().Done()
+		close(dialCanceled)
+	}))
+	defer up.Close()
+
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+	s.wsDialTimeout = 10 * time.Second
+
+	gw := httptest.NewServer(s)
+	defer gw.Close()
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, resp, err := websocket.Dial(dialCtx, wsURLForHTTP(gw.URL, "/v1/responses"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer abort-key"}},
+		})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		errCh <- err
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream dial never started")
+	}
+	dialCancel()
+
+	select {
+	case <-dialCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream dial was not canceled promptly when client disconnected")
+	}
+	if err := <-errCh; err == nil {
+		t.Fatal("expected canceled dial error")
+	}
+}
+
+func TestWSUpstreamDeltaFastPathZeroAlloc(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	wsState := &wsSessionState{}
+	wsState.lastResponseID.Store("")
+	delta := []byte(`{"type":"response.output_text.delta","sequence_number":7,"delta":"hello world"}`)
+	ctx := context.Background()
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		s.observeWSUpstreamFrame(ctx, nil, wsState, websocket.MessageText, delta)
+	}); allocs != 0 {
+		t.Fatalf("observeWSUpstreamFrame(delta) allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestWSDuplicateResponseKeyRejected(t *testing.T) {
+	st := &securityTestStore{
+		testStore: &testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: "https://upstream.example"}},
+		keys:      map[string]bool{"cred-dup-resp": true},
+	}
+	s := New(st, &wsSyncClassifier{}, "secret")
+	defer s.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+	state := &forwardState{key: "cred-dup-resp", trusted: true}
+	wsState := &wsSessionState{}
+	payload := []byte(`{"type":"response.create","response":{"input":"evil"},"response":null,"input":"safe"}`)
+	forward, blockErr := s.handleWSTurn(context.Background(), req, state, wsState, websocket.MessageText, payload)
+	if forward || blockErr == nil || blockErr.code != "invalid_request" {
+		t.Fatalf("duplicate response field not rejected: forward=%v blockErr=%+v", forward, blockErr)
 	}
 }

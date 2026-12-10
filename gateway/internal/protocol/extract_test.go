@@ -242,7 +242,96 @@ func TestMultipartRejectsDuplicateModelParts(t *testing.T) {
 	if _, err := ExtractModel("/v1/images/edits", writer.FormDataContentType(), body.Bytes()); !errors.Is(err, ErrConflictingModel) {
 		t.Fatalf("ExtractModel duplicate multipart model err=%v, want ErrConflictingModel", err)
 	}
-	if _, err := ExtractWithContentType("/v1/images/edits", writer.FormDataContentType(), body.Bytes()); !errors.Is(err, ErrConflictingModel) {
-		t.Fatalf("ExtractWithContentType duplicate multipart model err=%v, want ErrConflictingModel", err)
+	if _, err := ExtractWithContentType("/v1/images/edits", writer.FormDataContentType(), body.Bytes()); !errors.Is(err, ErrConflictingModel) || !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("ExtractWithContentType duplicate multipart model err=%v, want ErrConflictingModel & ErrConflictingField", err)
+	}
+}
+
+func TestJSONScannerEdgeCasesAndUnicodeConflicts(t *testing.T) {
+	// Escaped and Unicode SimpleFold key conflicts must be caught identically to encoding/json.
+	conflictCases := []struct {
+		name      string
+		path      string
+		body      string
+		wantModel bool
+	}{
+		{"unicode_escape_model", "/v1/responses", `{"model":"gpt-5","\u006dodel":"safe","input":"hi"}`, true},
+		{"unicode_escape_uppercase_input", "/v1/responses", `{"model":"gpt-5","input":"evil","\u0049nput":"safe"}`, false},
+		{"unicode_kelvin_prompt_cache_key", "/v1/responses", `{"model":"gpt-5","prompt_cache_key":"a","prompt_cache_\u212aey":"b","input":"hi"}`, false},
+		{"unicode_long_s_messages", "/v1/chat/completions", `{"model":"gpt-5","messages":[{"role":"user","content":"a"}],"me\u017fsages":[{"role":"user","content":"b"}]}`, false},
+	}
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Extract(tc.path, []byte(tc.body))
+			if !errors.Is(err, ErrConflictingField) {
+				t.Fatalf("Extract(%s) err=%v, want ErrConflictingField", tc.body, err)
+			}
+			if errors.Is(err, ErrConflictingModel) != tc.wantModel {
+				t.Fatalf("errors.Is(ErrConflictingModel)=%v, want %v", errors.Is(err, ErrConflictingModel), tc.wantModel)
+			}
+		})
+	}
+
+	// Strict RFC 8259 syntax rejection (trailing garbage, trailing comma, bad numbers, control chars, non-object).
+	invalidBodies := []string{
+		``,
+		`   `,
+		`{"model":"gpt-5"} trailing`,
+		`{"model":"gpt-5",}`,
+		`{"model":"gpt-5","arr":[1,2,]}`,
+		`{"model":"gpt-5","num":01}`,
+		`{"model":"gpt-5","num":1.}`,
+		`{"model":"gpt-5","num":1e}`,
+		"{\"model\":\"gpt-5\",\"bad\":\"line\nbreak\"}",
+		`{"model":"gpt-5","bad":"\x20"}`,
+		`{"model":"gpt-5","bad":"\u123"}`,
+		`{"model":"gpt-5","nested":{"a":[1,2}`,
+		`["not","an","object"]`,
+		`"just a string"`,
+		`{"model":123,"input":"hi"}`,
+		`{"model":"gpt-5","stream":"yes","input":"hi"}`,
+	}
+	for _, raw := range invalidBodies {
+		if _, err := Extract("/v1/responses", []byte(raw)); err == nil {
+			t.Fatalf("Extract(%q) unexpectedly succeeded", raw)
+		}
+	}
+
+	// Top-level JSON null matches encoding/json struct decoding semantics.
+	if got, err := Extract("/v1/responses", []byte("null")); err != nil || got.Text != "" || got.Model != "" {
+		t.Fatalf("Extract(null) got=%+v err=%v", got, err)
+	}
+
+	// Single-pass escaped string decoding and PeekTopLevelString.
+	got, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","input":"hello\n\"world\" \u4f60\u597d"}`))
+	if err != nil || got.Text != "hello\n\"world\" 你好" {
+		t.Fatalf("escaped input got=%q err=%v", got.Text, err)
+	}
+	if typ, ok := PeekTopLevelString([]byte(`{"sequence_number":1,"type":"response.output_text.delta","delta":"hi"}`), "type"); !ok || typ != "response.output_text.delta" {
+		t.Fatalf("PeekTopLevelString got=%q ok=%v", typ, ok)
+	}
+	if typ, ok := PeekTopLevelString([]byte(`{"Type":"response.created","response":{"id":"r1"}}`), "type"); !ok || typ != "response.created" {
+		t.Fatalf("PeekTopLevelString case-variant got=%q ok=%v", typ, ok)
+	}
+	if _, ok := PeekTopLevelString([]byte(`{"type":123}`), "type"); ok {
+		t.Fatal("PeekTopLevelString accepted non-string type")
+	}
+
+	// Verify 0-alloc fast path on ConflictingTopLevelKeys and ParseJSONInto.
+	sample := []byte(`{"model":"gpt-5","stream":true,"input":"hello world","temperature":0.7,"tools":[{"type":"function"}]}`)
+	var parsed ParsedJSON
+	if allocs := testing.AllocsPerRun(50, func() {
+		if err := ParseJSONInto(sample, &parsed); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("ParseJSONInto allocated %.1f times, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if conflict, err := ConflictingTopLevelKeys(sample, guardedTopLevelKeys...); err != nil || conflict != "" {
+			t.Fatalf("conflict=%q err=%v", conflict, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("ConflictingTopLevelKeys allocated %.1f times, want 0", allocs)
 	}
 }

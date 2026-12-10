@@ -96,22 +96,43 @@ func normalizeUserAgent(value string) string {
 	return strings.Join(slices.Compact(names), "+")
 }
 
-func sessionPlanForRequest(r *http.Request, credential, clientIP string, body []byte, protocolName string) sessionBlockPlan {
+func sessionPlanForParsedRequest(r *http.Request, credential, clientIP string, parsed *protocol.ParsedJSON, protocolName string) sessionBlockPlan {
 	plan := sessionBlockPlan{}
 	session := requestSession(r, "")
-	if session == "" {
-		session = bodySessionID(protocolName, body)
+	if session == "" && parsed != nil {
+		session = bodySessionIDFromParsed(protocolName, parsed)
 	}
 	plan.sessionID = session
 	plan.explicit = hashSessionKey(credential, session)
 	plan.transcript.scope = sessionScopeKey(credential, clientIP, r.UserAgent())
-	plan.derive = sync.OnceValue(func() transcriptPlan {
-		transcript := transcriptBlockPlan(credential, protocolName, body)
-		transcript.scope = plan.transcript.scope
-		return transcript
-	})
-	plan.keysAt = func(lengths []int) []string {
-		return transcriptKeysAt(credential, protocolName, body, lengths)
+	if parsed != nil && parsed.IsObject() && parsed.ConflictMask(protocol.TranscriptMask) == "" {
+		rawInstr, hasInstr := parsed.Raw(protocol.FieldInstructions)
+		seqField := protocol.FieldMessages
+		if protocolName == "openai_responses" {
+			seqField = protocol.FieldInput
+		}
+		if rawSeq, hasSeq := parsed.Raw(seqField); hasSeq {
+			scope := plan.transcript.scope
+			plan.derive = sync.OnceValue(func() transcriptPlan {
+				seq, ok := transcriptSequenceFromRaw(protocolName, rawSeq)
+				if !ok || len(seq) == 0 {
+					return transcriptPlan{scope: scope}
+				}
+				transcript := transcriptBlockPlanFromSequence(credential, protocolName, rawInstr, hasInstr, seq)
+				transcript.scope = scope
+				return transcript
+			})
+			plan.keysAt = func(lengths []int) []string {
+				if len(lengths) == 0 || strings.TrimSpace(credential) == "" {
+					return nil
+				}
+				seq, ok := transcriptSequenceFromRaw(protocolName, rawSeq)
+				if !ok || len(seq) == 0 {
+					return nil
+				}
+				return transcriptKeysAtFromSequence(credential, protocolName, rawInstr, hasInstr, seq, lengths)
+			}
+		}
 	}
 	return plan
 }
@@ -124,33 +145,24 @@ func wsResponseBlockKey(credential, responseID string) string {
 	return hashSessionKey(credential, "resp:"+responseID)
 }
 
-func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload []byte, state *wsTranscriptState, prevRespID string) sessionBlockPlan {
+func sessionPlanForParsedWSFrame(r *http.Request, credential, clientIP string, parsed *protocol.ParsedJSON, state *wsTranscriptState, prevRespID string) sessionBlockPlan {
 	if state == nil {
 		state = &wsTranscriptState{}
 	}
 	prevRespID = strings.TrimSpace(prevRespID)
-	var root map[string]json.RawMessage
-	hasObject := json.Unmarshal(payload, &root) == nil && root != nil
+	hasObject := parsed != nil && parsed.IsObject()
 
 	var frameItems []json.RawMessage
 	if hasObject {
-		if conflict, err := protocol.ConflictingTopLevelKeys(
-			payload,
-			"instructions", "input", "conversation_id", "prompt_cache_key", "conversation", "metadata",
-		); err != nil || conflict != "" {
+		if parsed.ConflictMask(protocol.WSTranscriptMask) != "" {
 			return sessionBlockPlan{}
 		}
-		rawInstr, ok, err := lookupJSONField(payload, root, "instructions")
-		if err != nil {
-			return sessionBlockPlan{}
-		}
-		if ok {
+		if rawInstr, ok := parsed.Raw(protocol.FieldInstructions); ok {
 			state.instructions = slices.Clone(rawInstr)
 			state.hasInstructions = true
 		}
-		frameItems, err = wsInputSequence(payload, root)
-		if err != nil {
-			return sessionBlockPlan{}
+		if rawInput, ok := parsed.Raw(protocol.FieldInput); ok {
+			frameItems = wsInputSequenceFromRaw(rawInput)
 		}
 	}
 	if prevRespID == "" {
@@ -168,16 +180,16 @@ func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload
 		session = requestSession(r, "")
 	}
 	if session == "" && hasObject {
-		session = bodySessionID("openai_responses", payload)
+		session = bodySessionIDFromParsed("openai_responses", parsed)
 	}
 	scope := sessionScopeKey(credential, clientIP, userAgent)
 
-	snapshotInstructions := slices.Clone(state.instructions)
+	// state.instructions and every element of state.items are immutable clones once
+	// stored, and resets replace state.items with nil without mutating prior elements.
+	// Capping slice capacity prevents any future append from aliasing this snapshot.
+	snapshotInstructions := state.instructions
 	snapshotHasInstructions := state.hasInstructions
-	snapshotItems := make([]json.RawMessage, len(state.items))
-	for i, item := range state.items {
-		snapshotItems[i] = slices.Clone(item)
-	}
+	snapshotItems := state.items[:len(state.items):len(state.items)]
 
 	plan := sessionBlockPlan{
 		sessionID: session,
@@ -203,26 +215,15 @@ func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload
 	return plan
 }
 
-func wsInputSequence(raw []byte, root map[string]json.RawMessage) ([]json.RawMessage, error) {
-	seq, ok, err := transcriptSequence(raw, "openai_responses", root)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		return seq, nil
-	}
-	rawInput, ok, err := lookupJSONField(raw, root, "input")
-	if err != nil || !ok {
-		return nil, err
+func wsInputSequenceFromRaw(rawInput json.RawMessage) []json.RawMessage {
+	if seq, ok := transcriptSequenceFromRaw("openai_responses", rawInput); ok {
+		return seq
 	}
 	trimmed := bytes.TrimSpace(rawInput)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(trimmed, &obj) == nil && obj != nil {
-			return []json.RawMessage{trimmed}, nil
-		}
+		return []json.RawMessage{trimmed}
 	}
-	return nil, nil
+	return nil
 }
 
 func appendBoundedWSItems(state *wsTranscriptState, items []json.RawMessage) {
@@ -251,24 +252,26 @@ func (p sessionBlockPlan) history() transcriptPlan {
 }
 
 func decodeTranscriptInput(protocolName string, body []byte) (instructions json.RawMessage, hasInstructions bool, sequence []json.RawMessage, ok bool) {
-	rawObj, root, objOK := decodeObject(body)
-	if !objOK {
+	var parsed protocol.ParsedJSON
+	if protocol.ParseJSONInto(body, &parsed) != nil || !parsed.IsObject() {
 		return nil, false, nil, false
 	}
-	if conflict, err := protocol.ConflictingTopLevelKeys(
-		rawObj,
-		"instructions", "input", "messages", "conversation", "conversation_id", "prompt_cache_key", "metadata",
-	); err != nil || conflict != "" {
+	if parsed.ConflictMask(protocol.TranscriptMask) != "" {
 		return nil, false, nil, false
 	}
-	seq, seqOK, err := transcriptSequence(rawObj, protocolName, root)
-	if err != nil || !seqOK || len(seq) == 0 {
+	seqField := protocol.FieldMessages
+	if protocolName == "openai_responses" {
+		seqField = protocol.FieldInput
+	}
+	rawSeq, hasSeq := parsed.Raw(seqField)
+	if !hasSeq {
 		return nil, false, nil, false
 	}
-	instr, hasInstr, err := lookupJSONField(rawObj, root, "instructions")
-	if err != nil {
+	seq, seqOK := transcriptSequenceFromRaw(protocolName, rawSeq)
+	if !seqOK || len(seq) == 0 {
 		return nil, false, nil, false
 	}
+	instr, hasInstr := parsed.Raw(protocol.FieldInstructions)
 	return instr, hasInstr, seq, true
 }
 
@@ -281,7 +284,7 @@ func transcriptSeed(credential, protocolName string, instructions json.RawMessag
 	if hasInstructions && len(instructions) > 0 {
 		var text *string
 		if json.Unmarshal(instructions, &text) != nil || text == nil || strings.TrimSpace(*text) != "" {
-			seed += "|instructions=" + canonicalJSON(instructions)
+			seed += "|instructions=" + string(canonicalJSONBytes(instructions))
 		}
 	}
 	return seed, true
@@ -298,6 +301,8 @@ func transcriptBlockPlan(credential, protocolName string, body []byte) transcrip
 	return transcriptBlockPlanFromSequence(credential, protocolName, instructions, hasInstructions, sequence)
 }
 
+var transcriptItemPrefix = []byte("|item=")
+
 func transcriptBlockPlanFromSequence(credential, protocolName string, instructions json.RawMessage, hasInstructions bool, sequence []json.RawMessage) transcriptPlan {
 	seed, ok := transcriptSeed(credential, protocolName, instructions, hasInstructions)
 	if !ok || len(sequence) == 0 {
@@ -309,17 +314,19 @@ func transcriptBlockPlanFromSequence(credential, protocolName string, instructio
 	hasModelItem := false
 	last := ""
 	itemLen := 0
+	var sumBuf [sha256.Size]byte
 	for _, item := range sequence {
-		canonical := canonicalJSON(item)
-		if strings.TrimSpace(canonical) == "" {
+		canonical := canonicalJSONBytes(item)
+		if len(bytes.TrimSpace(canonical)) == 0 {
 			continue
 		}
 		if startsUserTurn(item) && hasModelItem && last != "" {
 			plan.preLatest = last
 			plan.preLatestLen = itemLen
 		}
-		_, _ = h.Write([]byte("|item=" + canonical))
-		last = hex.EncodeToString(h.Sum(nil))
+		_, _ = h.Write(transcriptItemPrefix)
+		_, _ = h.Write(canonical)
+		last = hex.EncodeToString(h.Sum(sumBuf[:0]))
 		itemLen++
 		if len(plan.keys) < maxTranscriptLookupKeys {
 			plan.keys = append(plan.keys, last)
@@ -375,15 +382,17 @@ func transcriptKeysAtFromSequence(credential, protocolName string, instructions 
 	keys := make([]string, 0, minInt(len(targets), len(sequence)))
 	targetIdx := 0
 	itemLen := 0
+	var sumBuf [sha256.Size]byte
 	for _, item := range sequence {
-		canonical := canonicalJSON(item)
-		if strings.TrimSpace(canonical) == "" {
+		canonical := canonicalJSONBytes(item)
+		if len(bytes.TrimSpace(canonical)) == 0 {
 			continue
 		}
-		_, _ = h.Write([]byte("|item=" + canonical))
+		_, _ = h.Write(transcriptItemPrefix)
+		_, _ = h.Write(canonical)
 		itemLen++
 		if itemLen == targets[targetIdx] {
-			keys = append(keys, hex.EncodeToString(h.Sum(nil)))
+			keys = append(keys, hex.EncodeToString(h.Sum(sumBuf[:0])))
 			targetIdx++
 			if targetIdx >= len(targets) || itemLen >= maxLength {
 				break
@@ -393,87 +402,73 @@ func transcriptKeysAtFromSequence(credential, protocolName string, instructions 
 	return keys
 }
 
-func transcriptSequence(raw []byte, protocolName string, root map[string]json.RawMessage) ([]json.RawMessage, bool, error) {
-	field := "messages"
-	if protocolName == "openai_responses" {
-		field = "input"
+func transcriptSequenceFromRaw(protocolName string, rawField json.RawMessage) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(rawField)
+	if len(trimmed) == 0 {
+		return nil, false
 	}
-	rawField, ok, err := lookupJSONField(raw, root, field)
-	if err != nil || !ok {
-		return nil, false, err
+	if trimmed[0] == '[' {
+		var values []json.RawMessage
+		if json.Unmarshal(trimmed, &values) == nil {
+			return values, true
+		}
+		return nil, false
 	}
-	var values []json.RawMessage
-	if json.Unmarshal(rawField, &values) == nil {
-		return values, true, nil
-	}
-	if protocolName == "openai_responses" {
-		var text string
-		if json.Unmarshal(rawField, &text) == nil && strings.TrimSpace(text) != "" {
-			return []json.RawMessage{rawField}, true, nil
+	if protocolName == "openai_responses" && trimmed[0] == '"' {
+		if text, err := protocol.DecodeJSONString(trimmed); err == nil && strings.TrimSpace(text) != "" {
+			return []json.RawMessage{trimmed}, true
 		}
 	}
-	return nil, false, nil
+	return nil, false
 }
 
 func bodySessionID(protocolName string, body []byte) string {
-	rawObj, root, ok := decodeObject(body)
-	if !ok {
+	var parsed protocol.ParsedJSON
+	if protocol.ParseJSONInto(body, &parsed) != nil {
 		return ""
 	}
-	if conflict, err := protocol.ConflictingTopLevelKeys(
-		rawObj,
-		"conversation_id", "prompt_cache_key", "conversation", "metadata",
-	); err != nil || conflict != "" {
+	return bodySessionIDFromParsed(protocolName, &parsed)
+}
+
+func bodySessionIDFromParsed(protocolName string, parsed *protocol.ParsedJSON) string {
+	if parsed == nil || !parsed.IsObject() {
 		return ""
 	}
-	for _, key := range []string{"conversation_id", "prompt_cache_key"} {
-		if raw, ok, err := lookupJSONField(rawObj, root, key); err == nil && ok {
-			var value string
-			if json.Unmarshal(raw, &value) == nil {
+	if parsed.ConflictMask(protocol.SessionIDMask) != "" {
+		return ""
+	}
+	for _, field := range []protocol.FieldID{protocol.FieldConversationID, protocol.FieldPromptCacheKey} {
+		if raw, ok := parsed.Raw(field); ok && len(raw) > 0 && raw[0] == '"' {
+			if value, err := protocol.DecodeJSONString(raw); err == nil {
 				if value = sanitizeSessionID(value); value != "" {
 					return value
 				}
 			}
 		}
 	}
-	if raw, ok, err := lookupJSONField(rawObj, root, "conversation"); err == nil && ok {
-		var id string
-		if json.Unmarshal(raw, &id) == nil {
-			return sanitizeSessionID(id)
-		}
-		var conversation struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &conversation) == nil {
-			if value := sanitizeSessionID(conversation.ID); value != "" {
-				return value
+	if raw, ok := parsed.Raw(protocol.FieldConversation); ok && len(raw) > 0 {
+		switch raw[0] {
+		case '"':
+			if id, err := protocol.DecodeJSONString(raw); err == nil {
+				return sanitizeSessionID(id)
+			}
+		case '{':
+			var conversation struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(raw, &conversation) == nil {
+				if value := sanitizeSessionID(conversation.ID); value != "" {
+					return value
+				}
 			}
 		}
 	}
 	if protocolName == "anthropic" {
-		if raw, ok, err := lookupJSONField(rawObj, root, "metadata"); err == nil && ok {
+		if raw, ok := parsed.Raw(protocol.FieldMetadata); ok {
 			return sanitizeSessionID(protocol.AnthropicSessionID(raw))
 		}
 	}
 	return ""
-}
-
-func decodeObject(body []byte) (raw []byte, root map[string]json.RawMessage, ok bool) {
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(body, &obj) != nil || obj == nil {
-		return nil, nil, false
-	}
-	var typ string
-	if rawType, hasType, err := lookupJSONField(body, obj, "type"); err == nil && hasType {
-		_ = json.Unmarshal(rawType, &typ)
-	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(typ)), "response.") {
-		var nested map[string]json.RawMessage
-		if rawResp, hasResp, err := lookupJSONField(body, obj, "response"); err == nil && hasResp && json.Unmarshal(rawResp, &nested) == nil && nested != nil {
-			return rawResp, nested, true
-		}
-	}
-	return body, obj, true
 }
 
 func rawFieldCI(m map[string]json.RawMessage, name string) (json.RawMessage, bool) {
@@ -488,21 +483,43 @@ func rawFieldCI(m map[string]json.RawMessage, name string) (json.RawMessage, boo
 	return nil, false
 }
 
-func canonicalJSON(raw json.RawMessage) string {
+func canonicalJSONBytes(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if isAlreadyCanonicalJSONString(trimmed) {
+		return trimmed
+	}
 	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return string(raw)
+	if json.Unmarshal(trimmed, &value) != nil {
+		return raw
 	}
 	normalized, err := json.Marshal(value)
 	if err != nil {
-		return string(raw)
+		return raw
 	}
-	return string(normalized)
+	return normalized
+}
+
+// isAlreadyCanonicalJSONString reports whether b is a JSON string literal whose
+// bytes are guaranteed to match json.Marshal(decoded) byte-for-byte.
+func isAlreadyCanonicalJSONString(b []byte) bool {
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+		return false
+	}
+	for _, c := range b[1 : len(b)-1] {
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
 }
 
 func startsUserTurn(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
 	var item map[string]json.RawMessage
-	if json.Unmarshal(raw, &item) != nil {
+	if json.Unmarshal(trimmed, &item) != nil {
 		return false
 	}
 	var role, typ string
@@ -539,8 +556,12 @@ func startsUserTurn(raw json.RawMessage) bool {
 }
 
 func isModelGenerated(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
 	var item map[string]json.RawMessage
-	if json.Unmarshal(raw, &item) != nil {
+	if json.Unmarshal(trimmed, &item) != nil {
 		return false
 	}
 	var role, typ string
@@ -638,6 +659,9 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 			return "transcript_lookup_limit_exceeded", "history"
 		}
 		candidates = transcript.keys
+	}
+	if len(candidates) == 0 {
+		return "", ""
 	}
 	key, err = s.Store.FindSessionBlock(ctx, candidates, now)
 	if err != nil {

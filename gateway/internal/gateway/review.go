@@ -56,9 +56,12 @@ func (s *Server) reviewWithEvent(parent context.Context, event Event, p policy.P
 		event.Kind, event.ErrorKind = "warning", "classifier_input_too_long"
 		event.InputChars, event.JevInputLimit = inputChars, inputLimit
 		event.Decision = decision
-		event.TextPreview = preview(event.Text, 500)
 		if record {
+			limit := 500
+			event.previewChars = &limit
 			s.writeEvent(parent, event)
+		} else {
+			event.TextPreview = preview(event.Text, 500)
 		}
 		return count, decision, event
 	}
