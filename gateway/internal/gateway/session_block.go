@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,7 +18,18 @@ import (
 	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
-const maxTranscriptLookupKeys = 256
+const (
+	maxTranscriptLookupKeys = 256
+	maxWSTranscriptItems    = 256
+	maxWSTranscriptBytes    = 1 << 20
+)
+
+type wsTranscriptState struct {
+	instructions    json.RawMessage
+	hasInstructions bool
+	items           []json.RawMessage
+	totalBytes      int
+}
 
 // SessionBlockLengthStore indexes frozen transcript item lengths per scope so
 // long conversations query only the lengths with active freezes.
@@ -102,6 +114,116 @@ func sessionPlanForRequest(r *http.Request, credential, clientIP string, body []
 		return transcriptKeysAt(credential, protocolName, body, lengths)
 	}
 	return plan
+}
+
+func wsResponseBlockKey(credential, responseID string) string {
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" || strings.TrimSpace(credential) == "" {
+		return ""
+	}
+	return hashSessionKey(credential, "resp:"+responseID)
+}
+
+func sessionPlanForWSFrame(r *http.Request, credential, clientIP string, payload []byte, state *wsTranscriptState, prevRespID string) sessionBlockPlan {
+	if state == nil {
+		state = &wsTranscriptState{}
+	}
+	prevRespID = strings.TrimSpace(prevRespID)
+	var root map[string]json.RawMessage
+	hasObject := json.Unmarshal(payload, &root) == nil && root != nil
+
+	var frameItems []json.RawMessage
+	if hasObject {
+		if rawInstr, ok := root["instructions"]; ok {
+			state.instructions = slices.Clone(rawInstr)
+			state.hasInstructions = true
+		}
+		frameItems = wsInputSequence(root)
+	}
+	if prevRespID == "" {
+		state.items = nil
+		state.totalBytes = 0
+	}
+	if len(frameItems) > 0 {
+		appendBoundedWSItems(state, frameItems)
+	}
+
+	var userAgent string
+	session := ""
+	if r != nil {
+		userAgent = r.UserAgent()
+		session = requestSession(r, "")
+	}
+	if session == "" && hasObject {
+		session = bodySessionID("openai_responses", payload)
+	}
+	scope := sessionScopeKey(credential, clientIP, userAgent)
+
+	snapshotInstructions := slices.Clone(state.instructions)
+	snapshotHasInstructions := state.hasInstructions
+	snapshotItems := make([]json.RawMessage, len(state.items))
+	for i, item := range state.items {
+		snapshotItems[i] = slices.Clone(item)
+	}
+
+	plan := sessionBlockPlan{
+		sessionID: session,
+		explicit:  hashSessionKey(credential, session),
+		transcript: transcriptPlan{
+			scope: scope,
+		},
+		derive: sync.OnceValue(func() transcriptPlan {
+			transcript := transcriptBlockPlanFromSequence(credential, "openai_responses", snapshotInstructions, snapshotHasInstructions, snapshotItems)
+			transcript.scope = scope
+			return transcript
+		}),
+		keysAt: func(lengths []int) []string {
+			if strings.TrimSpace(credential) == "" {
+				return nil
+			}
+			return transcriptKeysAtFromSequence(credential, "openai_responses", snapshotInstructions, snapshotHasInstructions, snapshotItems, lengths)
+		},
+	}
+	if key := wsResponseBlockKey(credential, prevRespID); key != "" {
+		plan.extraKeys = []string{key}
+	}
+	return plan
+}
+
+func wsInputSequence(root map[string]json.RawMessage) []json.RawMessage {
+	if seq, ok := transcriptSequence("openai_responses", root); ok {
+		return seq
+	}
+	raw, ok := root["input"]
+	if !ok {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) == nil && obj != nil {
+			return []json.RawMessage{trimmed}
+		}
+	}
+	return nil
+}
+
+func appendBoundedWSItems(state *wsTranscriptState, items []json.RawMessage) {
+	for _, item := range items {
+		if len(state.items) >= maxWSTranscriptItems {
+			return
+		}
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if state.totalBytes+len(trimmed) > maxWSTranscriptBytes {
+			return
+		}
+		cloned := slices.Clone(trimmed)
+		state.items = append(state.items, cloned)
+		state.totalBytes += len(cloned)
+	}
 }
 
 func (p sessionBlockPlan) history() transcriptPlan {

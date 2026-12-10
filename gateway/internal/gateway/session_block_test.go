@@ -348,3 +348,73 @@ func TestBodySessionIDExtractsAnthropicSuffixSessionAndSanitizes(t *testing.T) {
 		t.Fatalf("got=%q", got)
 	}
 }
+
+func TestSessionPlanForWSFrameAccumulatesAndResetsOnNewChain(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+	var state wsTranscriptState
+
+	turn1Body := []byte(`{"type":"response.create","instructions":"sys","input":"first"}`)
+	plan1 := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", turn1Body, &state, "")
+	if len(plan1.extraKeys) != 0 {
+		t.Fatalf("turn 1 unexpected extraKeys=%v", plan1.extraKeys)
+	}
+	h1 := plan1.history()
+	wantTurn1 := transcriptBlockPlan("credential-a", "openai_responses", turn1Body)
+	if h1.exact == "" || h1.exact != wantTurn1.exact || len(state.items) != 1 || !state.hasInstructions {
+		t.Fatalf("turn 1 transcript mismatch: h1=%+v want=%+v stateLen=%d hasInstr=%v", h1, wantTurn1, len(state.items), state.hasInstructions)
+	}
+
+	turn2Body := []byte(`{"type":"response.create","previous_response_id":"resp_1","input":[{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`)
+	plan2 := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", turn2Body, &state, "resp_1")
+	wantRespKey := hashSessionKey("credential-a", "resp:resp_1")
+	if wantRespKey == "" || wsResponseBlockKey("credential-a", "resp_1") != wantRespKey || !containsString(plan2.extraKeys, wantRespKey) {
+		t.Fatalf("turn 2 missing resp extraKey: got=%v want=%q", plan2.extraKeys, wantRespKey)
+	}
+	if len(state.items) != 3 {
+		t.Fatalf("turn 2 state.items len=%d, want 3", len(state.items))
+	}
+	if keysAt1 := plan2.keysAt([]int{1}); len(keysAt1) != 1 || keysAt1[0] != h1.exact {
+		t.Fatalf("turn 2 keysAt([1])=%v, want [%q]", keysAt1, h1.exact)
+	}
+
+	// Turn 3 without previous_response_id resets transcript state cleanly (supporting single-object input)
+	// without mutating Turn 2's snapshotted plan closures.
+	turn3Body := []byte(`{"type":"response.create","input":{"type":"input_text","text":"fresh"}}`)
+	plan3 := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", turn3Body, &state, "")
+	if len(plan3.extraKeys) != 0 || len(state.items) != 1 {
+		t.Fatalf("turn 3 reset failed: extraKeys=%v stateLen=%d", plan3.extraKeys, len(state.items))
+	}
+	h2 := plan2.history()
+	if h2.exactLen != 3 || !containsString(h2.keys, h1.exact) {
+		t.Fatalf("turn 2 snapshotted history mutated after turn 3 reset: h2=%+v h1=%q", h2, h1.exact)
+	}
+	h3 := plan3.history()
+	if h3.exactLen != 1 || h3.exact == "" || h3.exact == h1.exact {
+		t.Fatalf("turn 3 history mismatch: h3=%+v h1=%+v", h3, h1)
+	}
+
+	// Turn 4 replacing instructions resets instructions and updates exact key.
+	turn4Body := []byte(`{"instructions":"override","input":{"type":"input_text","text":"fresh"}}`)
+	plan4 := sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", turn4Body, &state, "")
+	if h4 := plan4.history(); h4.exact == "" || h4.exact == h3.exact {
+		t.Fatalf("replacing instructions did not change exact key: h4=%+v h3=%+v", h4, h3)
+	}
+
+	// Bounds enforcement: max 256 items and max 1 MiB.
+	var boundedState wsTranscriptState
+	for i := 0; i < maxWSTranscriptItems+20; i++ {
+		itemBody := []byte(`{"previous_response_id":"resp_bound","input":"msg-` + strconv.Itoa(i) + `"}`)
+		sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", itemBody, &boundedState, "resp_bound")
+	}
+	if len(boundedState.items) != maxWSTranscriptItems {
+		t.Fatalf("boundedState.items len=%d, want %d", len(boundedState.items), maxWSTranscriptItems)
+	}
+
+	var byteBoundedState wsTranscriptState
+	bigItem := []byte(`{"previous_response_id":"resp_bytes","input":"` + strings.Repeat("x", (maxWSTranscriptBytes/2)+1024) + `"}`)
+	sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", bigItem, &byteBoundedState, "resp_bytes")
+	sessionPlanForWSFrame(r, "credential-a", "192.0.2.1", bigItem, &byteBoundedState, "resp_bytes")
+	if len(byteBoundedState.items) != 1 || byteBoundedState.totalBytes > maxWSTranscriptBytes {
+		t.Fatalf("byteBoundedState exceeded 1 MiB bound: len=%d totalBytes=%d", len(byteBoundedState.items), byteBoundedState.totalBytes)
+	}
+}
