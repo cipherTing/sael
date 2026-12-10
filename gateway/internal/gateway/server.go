@@ -209,6 +209,13 @@ type Server struct {
 	reviewContext          context.Context
 	reviewCancel           context.CancelFunc
 	closed                 bool
+	wsContext              context.Context
+	wsCancel               context.CancelFunc
+	wsWG                   sync.WaitGroup
+	wsDialTimeout          time.Duration
+	wsPingInterval         time.Duration
+	wsIdleTimeout          time.Duration
+	wsDrainTimeout         time.Duration
 	proxy                  atomic.Pointer[proxySnapshot]
 	transport              *http.Transport
 	buffers                relayBuffers
@@ -232,8 +239,27 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 	transport.MaxIdleConns = 1024
 	transport.MaxIdleConnsPerHost = 1024
 	ctx, cancel := context.WithCancel(context.Background())
+	wsCtx, wsCancel := context.WithCancel(context.Background())
 	security, _ := store.(SecurityStore)
-	return &Server{Updates: version.New(version.Version, version.Revision), transport: transport, Store: store, Security: security, MaxBodyBytes: 256 << 20, AsyncReviewConcurrency: 256, reviewContext: ctx, reviewCancel: cancel, Classifier: classifier, AdminPassword: adminPassword, Timeout: 5 * time.Second}
+	return &Server{
+		Updates:                version.New(version.Version, version.Revision),
+		transport:              transport,
+		Store:                  store,
+		Security:               security,
+		MaxBodyBytes:           256 << 20,
+		AsyncReviewConcurrency: 256,
+		reviewContext:          ctx,
+		reviewCancel:           cancel,
+		wsContext:              wsCtx,
+		wsCancel:               wsCancel,
+		wsDialTimeout:          15 * time.Second,
+		wsPingInterval:         30 * time.Second,
+		wsIdleTimeout:          time.Hour,
+		wsDrainTimeout:         1200 * time.Millisecond,
+		Classifier:             classifier,
+		AdminPassword:          adminPassword,
+		Timeout:                5 * time.Second,
+	}
 }
 
 // Close releases idle outbound connections owned by this gateway.
@@ -241,6 +267,17 @@ func (s *Server) Close() {
 	s.reviewMu.Lock()
 	s.closed = true
 	s.reviewMu.Unlock()
+	if s.wsCancel != nil {
+		s.wsCancel()
+	}
+	wsDone := make(chan struct{})
+	go func() { s.wsWG.Wait(); close(wsDone) }()
+	wsTimer := time.NewTimer(5 * time.Second)
+	defer wsTimer.Stop()
+	select {
+	case <-wsDone:
+	case <-wsTimer.C:
+	}
 	done := make(chan struct{})
 	go func() { s.reviewWG.Wait(); close(done) }()
 	timer := time.NewTimer(10 * time.Second)
@@ -266,6 +303,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
 		_, _ = w.Write([]byte("ok"))
 		return
+	}
+	if isWebSocketUpgradeRequest(r) {
+		if protocolName := wsMonitoredProtocol(r.URL.Path); protocolName != "" {
+			s.proxyWebSocket(w, r, protocolName)
+			return
+		}
 	}
 	if r.Method == http.MethodPost && protocol.Monitored(protocol.Name(r.URL.Path)) {
 		s.proxyRequest(w, r)
