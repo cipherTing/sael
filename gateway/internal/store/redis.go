@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -480,6 +481,73 @@ func (s *RedisStore) FindSessionBlock(ctx context.Context, keys []string, _ time
 	}
 	return "", nil
 }
+
+var _ gateway.SessionBlockLengthStore = (*RedisStore)(nil)
+
+func sessionBlockLengthsRedisKey(scope string) string {
+	return sessionPrefix + "lengths:" + scope
+}
+
+var putSessionBlockLengthsScript = redis.NewScript(`
+local nowMs = tonumber(ARGV[1])
+local untilMs = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+for i = 3, #ARGV do
+	local member = ARGV[i]
+	local cur = redis.call('ZSCORE', KEYS[1], member)
+	if not cur or tonumber(cur) < untilMs then
+		redis.call('ZADD', KEYS[1], untilMs, member)
+	end
+	-- Keep the longest expiry per length.
+end
+local expires = redis.call('PEXPIRETIME', KEYS[1])
+if expires == -1 or (expires >= 0 and expires < untilMs) then
+	redis.call('PEXPIREAT', KEYS[1], untilMs)
+end
+return 1`)
+
+// PutSessionBlockLengths records frozen transcript lengths for scope in a Redis ZSET,
+// preserving longer existing expiries per length and extending the key TTL to match.
+func (s *RedisStore) PutSessionBlockLengths(ctx context.Context, scope string, lengths []int, until time.Time) error {
+	now := time.Now()
+	if scope == "" || !until.After(now) {
+		return nil
+	}
+	targets := normalizeSessionBlockLengths(lengths)
+	if len(targets) == 0 {
+		return nil
+	}
+	args := make([]any, 0, 2+len(targets))
+	args = append(args, now.UnixMilli(), until.UnixMilli())
+	for _, n := range targets {
+		args = append(args, strconv.Itoa(n))
+	}
+	return putSessionBlockLengthsScript.Run(ctx, s.redis, []string{sessionBlockLengthsRedisKey(scope)}, args...).Err()
+}
+
+// SessionBlockLengths returns active frozen transcript lengths for scope in ascending order.
+func (s *RedisStore) SessionBlockLengths(ctx context.Context, scope string, now time.Time) ([]int, error) {
+	if scope == "" {
+		return nil, nil
+	}
+	members, err := s.redis.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:     sessionBlockLengthsRedisKey(scope),
+		Start:   "(" + strconv.FormatInt(now.UnixMilli(), 10),
+		Stop:    "+inf",
+		ByScore: true,
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	lengths := make([]int, 0, len(members))
+	for _, member := range members {
+		if n, err := strconv.Atoi(member); err == nil && n > 0 {
+			lengths = append(lengths, n)
+		}
+	}
+	return normalizeSessionBlockLengths(lengths), nil
+}
+
 func (s *RedisStore) migrateSessionBlocks(ctx context.Context) error {
 	rows, err := s.pool.Query(ctx, "SELECT session_hash,expires_at FROM gateway_session_blocks WHERE expires_at>now()")
 	if err != nil {
@@ -491,6 +559,14 @@ func (s *RedisStore) migrateSessionBlocks(ctx context.Context) error {
 		var until time.Time
 		if err := rows.Scan(&key, &until); err != nil {
 			return err
+		}
+		if strings.HasPrefix(key, sessionBlockLengthPrefix) {
+			if scope, n, ok := parseSessionBlockLengthKey(key); ok {
+				if err := s.PutSessionBlockLengths(ctx, scope, []int{n}, until); err != nil && !errors.Is(err, redis.Nil) {
+					return err
+				}
+			}
+			continue
 		}
 		if err := s.PutSessionBlock(ctx, key, until); err != nil && !errors.Is(err, redis.Nil) {
 			return err

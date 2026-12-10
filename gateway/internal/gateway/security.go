@@ -86,29 +86,49 @@ func (s *Server) prepareForward(r *http.Request, idle time.Duration) (*http.Requ
 // It never consumes or changes the response, including long-lived SSE streams.
 func (s *Server) observeCredential(resp *http.Response) error {
 	state, ok := resp.Request.Context().Value(forwardStateKey{}).(*forwardState)
-	if !ok || state.key == "" || resp.Request.Method != "POST" || !protocol.Monitored(protocol.Name(resp.Request.URL.Path)) {
+	if !ok || state == nil || state.key == "" || resp.Request.Method != "POST" || !protocol.Monitored(protocol.Name(resp.Request.URL.Path)) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(resp.Request.Context()), time.Second)
-	defer cancel()
-	var err error
 	if resp.StatusCode == http.StatusUnauthorized {
-		err = s.Security.ForgetKey(ctx, state.key)
-	} else if !state.trusted && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.revokeCredential(resp.Request.Context(), state)
+		return nil
+	}
+	if !state.trusted && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if contentType == "application/json" || contentType == "text/event-stream" {
-			if capture, ok := s.Store.(CredentialCapture); ok {
-				err = capture.RegisterCredential(ctx, state.key, state.config.BaseURL, credentialValue(resp.Request), state.idle)
-			}
-			if err == nil {
-				err = s.Security.RememberKey(ctx, state.key, state.idle)
-			}
+			s.learnCredential(resp.Request.Context(), state, credentialValue(resp.Request))
 		}
+	}
+	return nil
+}
+
+func (s *Server) learnCredential(ctx context.Context, state *forwardState, rawKey string) {
+	if state == nil || state.key == "" || state.trusted {
+		return
+	}
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	var err error
+	if capture, ok := s.Store.(CredentialCapture); ok {
+		err = capture.RegisterCredential(updateCtx, state.key, state.config.BaseURL, rawKey, state.idle)
+	}
+	if err == nil && s.Security != nil {
+		err = s.Security.RememberKey(updateCtx, state.key, state.idle)
 	}
 	if err != nil {
 		slog.Warn("credential state update failed", "error", err)
 	}
-	return nil
+}
+
+func (s *Server) revokeCredential(ctx context.Context, state *forwardState) {
+	if state == nil || state.key == "" || s.Security == nil {
+		return
+	}
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := s.Security.ForgetKey(updateCtx, state.key); err != nil {
+		slog.Warn("credential state update failed", "error", err)
+	}
 }
 
 func credentialValue(r *http.Request) string {

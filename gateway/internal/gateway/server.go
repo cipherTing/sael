@@ -47,6 +47,7 @@ type configuredClassifier interface {
 // Event records one hit or classifier failure.
 type Event struct {
 	sessionPlan     *sessionBlockPlan
+	previewChars    *int
 	ContentType     string              `json:"content_type,omitempty"`
 	RequestBytes    int64               `json:"request_bytes,omitempty"`
 	ExecutionMode   policy.ReviewMode   `json:"execution_mode,omitempty"`
@@ -200,6 +201,7 @@ type Server struct {
 	ReviewCache            ReviewCache
 	Security               SecurityStore
 	MaxBodyBytes           int64
+	WSReadLimit            int64
 	reviewAPIActive        atomic.Int64
 	reviewMu               sync.Mutex
 	reviewWG               sync.WaitGroup
@@ -209,6 +211,14 @@ type Server struct {
 	reviewContext          context.Context
 	reviewCancel           context.CancelFunc
 	closed                 bool
+	wsContext              context.Context
+	wsCancel               context.CancelFunc
+	wsWG                   sync.WaitGroup
+	wsDialTimeout          time.Duration
+	wsWriteTimeout         time.Duration
+	wsPingInterval         time.Duration
+	wsIdleTimeout          time.Duration
+	wsDrainTimeout         time.Duration
 	proxy                  atomic.Pointer[proxySnapshot]
 	transport              *http.Transport
 	buffers                relayBuffers
@@ -232,8 +242,29 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 	transport.MaxIdleConns = 1024
 	transport.MaxIdleConnsPerHost = 1024
 	ctx, cancel := context.WithCancel(context.Background())
+	wsCtx, wsCancel := context.WithCancel(context.Background())
 	security, _ := store.(SecurityStore)
-	return &Server{Updates: version.New(version.Version, version.Revision), transport: transport, Store: store, Security: security, MaxBodyBytes: 256 << 20, AsyncReviewConcurrency: 256, reviewContext: ctx, reviewCancel: cancel, Classifier: classifier, AdminPassword: adminPassword, Timeout: 5 * time.Second}
+	return &Server{
+		Updates:                version.New(version.Version, version.Revision),
+		transport:              transport,
+		Store:                  store,
+		Security:               security,
+		MaxBodyBytes:           256 << 20,
+		WSReadLimit:            defaultWSReadLimit,
+		AsyncReviewConcurrency: 256,
+		reviewContext:          ctx,
+		reviewCancel:           cancel,
+		wsContext:              wsCtx,
+		wsCancel:               wsCancel,
+		wsDialTimeout:          15 * time.Second,
+		wsWriteTimeout:         defaultWSWriteTimeout,
+		wsPingInterval:         30 * time.Second,
+		wsIdleTimeout:          time.Hour,
+		wsDrainTimeout:         1200 * time.Millisecond,
+		Classifier:             classifier,
+		AdminPassword:          adminPassword,
+		Timeout:                5 * time.Second,
+	}
 }
 
 // Close releases idle outbound connections owned by this gateway.
@@ -241,6 +272,17 @@ func (s *Server) Close() {
 	s.reviewMu.Lock()
 	s.closed = true
 	s.reviewMu.Unlock()
+	if s.wsCancel != nil {
+		s.wsCancel()
+	}
+	wsDone := make(chan struct{})
+	go func() { s.wsWG.Wait(); close(wsDone) }()
+	wsTimer := time.NewTimer(5 * time.Second)
+	defer wsTimer.Stop()
+	select {
+	case <-wsDone:
+	case <-wsTimer.C:
+	}
 	done := make(chan struct{})
 	go func() { s.reviewWG.Wait(); close(done) }()
 	timer := time.NewTimer(10 * time.Second)
@@ -266,6 +308,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
 		_, _ = w.Write([]byte("ok"))
 		return
+	}
+	if isWebSocketUpgradeRequest(r) {
+		if protocolName := wsMonitoredProtocol(r.URL.Path); protocolName != "" {
+			s.proxyWebSocket(w, r, protocolName)
+			return
+		}
 	}
 	if r.Method == http.MethodPost && protocol.Monitored(protocol.Name(r.URL.Path)) {
 		s.proxyRequest(w, r)
@@ -314,21 +362,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.SetXForwarded()
-			pr.Out.Header.Del("X-Real-IP")
-			if ip := s.clientIP(pr.In); ip != "" {
-				pr.Out.Header.Set("X-Forwarded-For", ip)
-				pr.Out.Header.Set("X-Real-IP", ip)
-			} else {
-				pr.Out.Header.Del("X-Forwarded-For")
-			}
-			if peer, err := peerIP(pr.In); err == nil && s.trustsProxy(peer) {
-				if proto := strings.ToLower(pr.In.Header.Get("X-Forwarded-Proto")); proto == "http" || proto == "https" {
-					pr.Out.Header.Set("X-Forwarded-Proto", proto)
-				}
-				if host := pr.In.Header.Get("X-Forwarded-Host"); host != "" && !strings.ContainsAny(host, "/, \t\r\n?#@\\") {
-					pr.Out.Header.Set("X-Forwarded-Host", host)
-				}
-			}
+			s.applyForwardedHeaders(pr.Out.Header, pr.In)
 		},
 		Transport: s.transport, BufferPool: &s.buffers, FlushInterval: -1, ModifyResponse: s.observeCredential,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -383,7 +417,7 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		bypass("untrusted_key")
 		return
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r.Body, r.ContentLength, s.MaxBodyBytes)
 	if err != nil {
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
@@ -392,7 +426,62 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	model, err := protocol.ExtractModel(r.URL.Path, r.Header.Get("Content-Type"), body)
+	contentType := r.Header.Get("Content-Type")
+	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
+		(r.URL.Path == "/v1/images/edits" || r.URL.Path == "/v1/images/variations")
+	credential := ""
+	if state != nil {
+		credential = state.key
+	}
+	var (
+		parsed    protocol.ParsedJSON
+		model     string
+		meta      protocol.Request
+		blockPlan sessionBlockPlan
+	)
+	if isMultipartImages {
+		model, err = protocol.ExtractModel(r.URL.Path, contentType, body)
+		if err != nil {
+			count.Outcome = "invalid_json"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			http.Error(w, "invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		count.Model = model
+		applies := func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model) }
+		if !slices.ContainsFunc(p.Scenes, applies) {
+			bypass("no_scene")
+			return
+		}
+		meta, err = protocol.ExtractWithContentType(r.URL.Path, contentType, body)
+		if err != nil {
+			count.Outcome = "invalid_json"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			http.Error(w, "invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), nil, meta.Protocol)
+		res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
+		if res.canceled {
+			return
+		}
+		if res.blocked {
+			writeBlock(w, meta.Protocol, requestID, res.blockMessage)
+			return
+		}
+		s.forward(w, r)
+		return
+	}
+	if err := protocol.ParseJSONInto(body, &parsed); err != nil {
+		count.Outcome = "invalid_json"
+		s.observeIngress(r.Context(), count)
+		s.recordCount(count)
+		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		return
+	}
+	model, err = protocol.ExtractModelParsed(&parsed)
 	if err != nil {
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
@@ -406,7 +495,7 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		bypass("no_scene")
 		return
 	}
-	meta, err := protocol.ExtractWithContentType(r.URL.Path, r.Header.Get("Content-Type"), body)
+	meta, err = protocol.ExtractParsed(r.URL.Path, &parsed)
 	if err != nil {
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
@@ -414,65 +503,112 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON request", http.StatusBadRequest)
 		return
 	}
+	blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), &parsed, meta.Protocol)
+	res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
+	if res.canceled {
+		return
+	}
+	if res.blocked {
+		writeBlock(w, meta.Protocol, requestID, res.blockMessage)
+		return
+	}
+	s.forward(w, r)
+}
+
+func (s *Server) applyForwardedHeaders(dst http.Header, in *http.Request) {
+	dst.Del("X-Real-IP")
+	if ip := s.clientIP(in); ip != "" {
+		dst.Set("X-Forwarded-For", ip)
+		dst.Set("X-Real-IP", ip)
+	} else {
+		dst.Del("X-Forwarded-For")
+	}
+	if peer, err := peerIP(in); err == nil && s.trustsProxy(peer) {
+		if proto := strings.ToLower(in.Header.Get("X-Forwarded-Proto")); proto == "http" || proto == "https" {
+			dst.Set("X-Forwarded-Proto", proto)
+		}
+		if host := in.Header.Get("X-Forwarded-Host"); host != "" && !strings.ContainsAny(host, "/, \t\r\n?#@\\") {
+			dst.Set("X-Forwarded-Host", host)
+		}
+	}
+}
+
+type turnResult struct {
+	blocked      bool
+	frozen       bool
+	canceled     bool
+	blockMessage string
+	outcome      string
+}
+
+func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, contentType string, requestBytes int64, p policy.Policy, state *forwardState, meta protocol.Request, count Count, blockPlan sessionBlockPlan, applies func(policy.Scene) bool) turnResult {
 	count.UserInput = meta.Text != ""
-	s.observeIngress(r.Context(), count)
+	s.observeIngress(ctx, count)
 	credential := ""
 	if state != nil {
 		credential = state.key
 	}
-	blockPlan := sessionPlanForRequest(r, credential, s.clientIP(r), body, meta.Protocol)
 	meta.SessionID = requestSession(r, meta.SessionID)
 	if meta.SessionID == "" {
 		meta.SessionID = blockPlan.sessionID
 	}
-	blockPlan.explicit = hashSessionKey(credential, meta.SessionID)
-	event := s.baseEvent(r, requestID, meta, p)
+	if meta.SessionID != "" {
+		blockPlan.explicit = hashSessionKey(credential, meta.SessionID)
+	}
+	event := s.baseEvent(r, requestID, contentType, requestBytes, meta, p)
+	if event.CredentialID == "" && state != nil {
+		event.CredentialID = state.key
+	}
 	event.sessionPlan = &blockPlan
 	if meta.SessionID != "" {
 		event.SessionSource = "explicit"
 		event.SessionRef = shortSessionRef(meta.SessionID)
 	}
 	if slices.ContainsFunc(p.Scenes, func(scene policy.Scene) bool { return applies(scene) && scene.SessionBlockEnabled }) {
-		if blockedKey, source := s.sessionBlocked(r.Context(), blockPlan); blockedKey != "" {
+		if blockedKey, source := s.sessionBlocked(ctx, blockPlan); blockedKey != "" {
 			event.SessionSource = source
 			event.SessionRef = shortSessionRef(blockedKey)
 			count.Outcome = "session_blocked"
 			event.Kind = "warning"
 			event.Decision = policy.Decision{Action: policy.Block}
 			event.ErrorKind = "session_blocked"
-			s.writeEvent(r.Context(), event)
+			s.writeEvent(ctx, event)
 			s.recordCount(count)
-			writeBlock(w, meta.Protocol, requestID, p.FormatBlockMessage(requestID, r.URL.Path, meta.Model))
-			return
+			return turnResult{
+				blocked:      true,
+				frozen:       true,
+				blockMessage: p.FormatBlockMessage(requestID, r.URL.Path, meta.Model),
+				outcome:      count.Outcome,
+			}
 		}
 	}
 	if meta.Text == "" {
 		count.Outcome = "no_text"
 		s.recordCount(count)
-		s.forward(w, r)
-		return
+		return turnResult{outcome: count.Outcome}
 	}
-	if provider, ok := s.Store.(KeySampleRateProvider); ok {
-		rate, err := provider.KeySampleRate(r.Context(), state.key)
-		switch {
-		case err != nil:
-			slog.Warn("key sampling lookup failed; review continues", "error", err)
-		case rate < 0 || rate > 100:
-			slog.Warn("key sampling rate is invalid; review continues", "rate", rate)
-		case !sampledForReview(state.key, requestID, rate):
-			if rate == 0 {
-				event.Kind = "exempt"
-				event.Decision = policy.Decision{Action: policy.Allow, Reason: "key_exempt"}
-				count.Outcome = "exempt"
-			} else {
-				event.Kind = "sampled"
-				event.Decision = policy.Decision{Action: policy.Allow, Reason: "sampling_skipped"}
-				count.Outcome = "sampled"
+	if state != nil && state.key != "" {
+		if provider, ok := s.Store.(KeySampleRateProvider); ok {
+			rate, err := provider.KeySampleRate(ctx, state.key)
+			switch {
+			case err != nil:
+				slog.Warn("key sampling lookup failed; review continues", "error", err)
+			case rate < 0 || rate > 100:
+				slog.Warn("key sampling rate is invalid; review continues", "rate", rate)
+			case !sampledForReview(state.key, requestID, rate):
+				if rate == 0 {
+					event.Kind = "exempt"
+					event.Decision = policy.Decision{Action: policy.Allow, Reason: "key_exempt"}
+					count.Outcome = "exempt"
+				} else {
+					event.Kind = "sampled"
+					event.Decision = policy.Decision{Action: policy.Allow, Reason: "sampling_skipped"}
+					count.Outcome = "sampled"
+				}
+				s.writeEvent(ctx, event)
+				s.recordCount(count)
+				return turnResult{outcome: count.Outcome}
 			}
-			s.writeEvent(r.Context(), event)
-			s.recordCount(count)
-			s.forward(w, r)
-			return
 		}
 	}
 	if !slices.ContainsFunc(p.Scenes, func(scene policy.Scene) bool { return applies(scene) && scene.Mode() == policy.Blocking }) {
@@ -484,23 +620,29 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 				slog.Warn("nonblocking review capacity reached; review skipped", "limit", s.AsyncReviewConcurrency)
 			}
 			s.recordCount(count)
+			return turnResult{outcome: count.Outcome}
 		}
-		s.forward(w, r)
-		return
+		return turnResult{}
 	}
-	result, decision := s.review(r.Context(), event, p, count)
+	result, decision := s.review(ctx, event, p, count)
 	s.recordCount(result)
-	if r.Context().Err() != nil {
-		return
+	if ctx.Err() != nil {
+		return turnResult{canceled: true}
 	}
-	if ttl := winningSceneFreezeTTL(p, decision); ttl > 0 {
-		s.rememberSessionBlock(r.Context(), blockPlan, ttl)
+	ttl := winningSceneFreezeTTL(p, decision)
+	if ttl > 0 {
+		s.rememberSessionBlock(ctx, blockPlan, ttl)
 	}
+	var blockMessage string
 	if decision.Action == policy.Block {
-		writeBlock(w, meta.Protocol, requestID, p.FormatBlockMessage(requestID, r.URL.Path, meta.Model))
-		return
+		blockMessage = p.FormatBlockMessage(requestID, r.URL.Path, meta.Model)
 	}
-	s.forward(w, r)
+	return turnResult{
+		blocked:      decision.Action == policy.Block,
+		frozen:       ttl > 0,
+		blockMessage: blockMessage,
+		outcome:      result.Outcome,
+	}
 }
 
 func shortSessionRef(value string) string {
@@ -510,23 +652,21 @@ func shortSessionRef(value string) string {
 	return value[:12]
 }
 
-func (s *Server) baseEvent(r *http.Request, requestID string, meta protocol.Request, p policy.Policy) Event {
-	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+func (s *Server) baseEvent(r *http.Request, requestID, contentType string, requestBytes int64, meta protocol.Request, p policy.Policy) Event {
+	parsedContentType, _, _ := mime.ParseMediaType(contentType)
 	event := Event{ID: newID(), Time: time.Now().UTC(), RequestID: requestID,
 		Protocol: meta.Protocol, EndpointGroup: protocol.Group(meta.Protocol), ImageOperation: protocol.ImageOperation(meta.Protocol), Endpoint: r.URL.Path, Model: meta.Model, Stream: meta.Stream,
 		HasNonText: meta.HasNonText, Text: meta.Text, InputChars: utf8.RuneCountInString(meta.Text),
-		ContentType: contentType, RequestBytes: r.ContentLength,
+		ContentType: parsedContentType, RequestBytes: requestBytes,
 		Parameters: meta.Parameters, ClientIP: s.clientIP(r), UserAgent: privacy.RedactText(r.UserAgent()),
 		SessionID: meta.SessionID, ClientRequestID: requestHeader(r, "X-Client-Request-Id", "X-Request-Id")}
-	if state, ok := r.Context().Value(forwardStateKey{}).(*forwardState); ok {
+	if state, ok := r.Context().Value(forwardStateKey{}).(*forwardState); ok && state != nil {
 		event.CredentialID = state.key
 	}
 	if event.SessionID == "" {
 		event.SessionID = meta.SessionID
 	}
-	if p.PreviewChars != nil {
-		event.TextPreview = preview(meta.Text, *p.PreviewChars)
-	}
+	event.previewChars = p.PreviewChars
 	return event
 }
 
@@ -559,8 +699,13 @@ func (s *Server) writeEvent(ctx context.Context, e Event) {
 			e.SessionSource, e.SessionRef = "history", shortSessionRef(transcript.exact)
 		}
 	}
+	previewChars := e.previewChars
 	e.sessionPlan = nil
+	e.previewChars = nil
 	e.Redact()
+	if e.TextPreview == "" && previewChars != nil && *previewChars > 0 {
+		e.TextPreview = truncateRunes(strings.TrimSpace(e.Text), *previewChars)
+	}
 	if err := s.Store.WriteEvent(ctx, e); err != nil {
 		slog.Error("record event failed", "error", err, "request_id", e.RequestID)
 	}
@@ -578,12 +723,56 @@ func preview(text string, length int) string {
 	if length <= 0 {
 		return ""
 	}
-	text = privacy.RedactText(text)
-	r := []rune(strings.TrimSpace(text))
-	if len(r) > length {
-		r = r[:length]
+	return truncateRunes(strings.TrimSpace(privacy.RedactText(text)), length)
+}
+
+func truncateRunes(text string, length int) string {
+	if length <= 0 || text == "" {
+		return ""
 	}
-	return string(r)
+	count := 0
+	for i := range text {
+		if count == length {
+			return strings.Clone(text[:i])
+		}
+		count++
+	}
+	return text
+}
+
+func readRequestBody(body io.Reader, contentLength, maxBodyBytes int64) ([]byte, error) {
+	const maxPrealloc = 1 << 20
+	if contentLength <= 0 {
+		return io.ReadAll(body)
+	}
+	initial := contentLength
+	if maxBodyBytes > 0 && initial > maxBodyBytes+1 {
+		initial = maxBodyBytes + 1
+	}
+	if initial > maxPrealloc {
+		initial = maxPrealloc
+	}
+	buf := make([]byte, 0, initial+1)
+	for {
+		if len(buf) == cap(buf) {
+			// Grow cleanly if actual body exceeds initial Content-Length or maxPrealloc.
+			nextCap := cap(buf) * 2
+			if nextCap < 512 {
+				nextCap = 512
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
 }
 
 func requestHeader(r *http.Request, keys ...string) string {
