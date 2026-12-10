@@ -142,6 +142,9 @@ func ExtractParsed(path string, parsed *ParsedJSON) (Request, error) {
 	if conflict := parsed.ConflictMask(HTTPGuardedMask); conflict != "" {
 		return Request{}, conflictingFieldError{field: conflict}
 	}
+	if nested := parsed.NestedConflict(); nested != "" {
+		return Request{}, conflictingFieldError{field: nested}
+	}
 	var model, prompt string
 	var stream bool
 	if raw, ok := parsed.Raw(FieldModel); ok {

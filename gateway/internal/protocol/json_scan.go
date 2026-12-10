@@ -2,14 +2,25 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"math/bits"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-const maxJSONDepth = 10000
+const (
+	maxJSONDepth       = 10000
+	linearKeyLimit     = 32
+	initialStackCap    = 32
+	initialKeyArenaCap = 64
+)
+
+var jsonKeyHashSeed = maphash.MakeSeed()
 
 var (
 	errInvalidJSON     = errors.New("invalid JSON")
@@ -139,12 +150,13 @@ const (
 // ParsedJSON holds zero-copy top-level field slices and duplicate/case-conflict
 // bitmasks produced by a single RFC 8259 scan of a JSON payload.
 type ParsedJSON struct {
-	isObject bool
-	isNull   bool
-	seen     uint64
-	dup      uint64
-	exact    uint64
-	fields   [jsonFieldCount]json.RawMessage
+	isObject       bool
+	isNull         bool
+	seen           uint64
+	dup            uint64
+	exact          uint64
+	nestedConflict string
+	fields         [jsonFieldCount]json.RawMessage
 }
 
 // IsObject reports whether the top-level JSON value is an object.
@@ -189,6 +201,23 @@ func (p *ParsedJSON) ConflictMask(mask uint64) string {
 	return fieldNames[idx]
 }
 
+// NestedConflict returns the path of the first duplicate or case-conflicting key
+// detected inside any nested JSON object, or "" when no nested conflict was found.
+func (p *ParsedJSON) NestedConflict() string {
+	if p == nil {
+		return ""
+	}
+	return p.nestedConflict
+}
+
+// stripUTF8BOM strips a single optional leading UTF-8 BOM (0xEF 0xBB 0xBF).
+func stripUTF8BOM(b []byte) []byte {
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		return b[3:]
+	}
+	return b
+}
+
 // ParseJSON scans body once, validating RFC 8259 JSON syntax and populating a ParsedJSON.
 func ParseJSON(body []byte) (ParsedJSON, error) {
 	var parsed ParsedJSON
@@ -200,6 +229,7 @@ func ParseJSON(body []byte) (ParsedJSON, error) {
 // and populates dst with zero-copy top-level field slices and conflict bitmasks.
 func ParseJSONInto(body []byte, dst *ParsedJSON) error {
 	*dst = ParsedJSON{}
+	body = stripUTF8BOM(body)
 	i := skipWS(body, 0)
 	if i >= len(body) {
 		return errInvalidJSON
@@ -211,6 +241,17 @@ func ParseJSONInto(body []byte, dst *ParsedJSON) error {
 				return errInvalidJSON
 			}
 			dst.isNull = true
+			return nil
+		}
+		if body[i] == '[' {
+			end, nestedConflict, err := scanNestedValue(body, i, false, 0, 0, false, false, maxJSONDepth)
+			if err != nil {
+				return err
+			}
+			if skipWS(body, end) != len(body) {
+				return errInvalidJSON
+			}
+			dst.nestedConflict = nestedConflict
 			return nil
 		}
 		end, err := skipJSONValueBytes(body, i)
@@ -252,9 +293,31 @@ func ParseJSONInto(body []byte, dst *ParsedJSON) error {
 		if valStart >= len(body) {
 			return errInvalidJSON
 		}
-		valEnd, err := skipJSONValueBytes(body, valStart)
-		if err != nil {
-			return err
+		var valEnd int
+		if dst.nestedConflict == "" && (body[valStart] == '{' || body[valStart] == '[') {
+			rootFreeform := isFreeformMember(body[keyStart:keyEnd], complexKey, false)
+			var nestedConflict string
+			valEnd, nestedConflict, err = scanNestedValue(
+				body,
+				valStart,
+				true,
+				keyStart,
+				keyEnd,
+				complexKey,
+				rootFreeform,
+				maxJSONDepth-1,
+			)
+			if err != nil {
+				return err
+			}
+			if nestedConflict != "" {
+				dst.nestedConflict = nestedConflict
+			}
+		} else {
+			valEnd, err = skipJSONValueBytesDepth(body, valStart, maxJSONDepth-1)
+			if err != nil {
+				return err
+			}
 		}
 		if id, isExact, matched := matchKnownField(body[keyStart:keyEnd], complexKey); matched {
 			bit := uint64(1) << id
@@ -339,6 +402,7 @@ func PeekTopLevelStringFold(body []byte, field string, targets ...string) (strin
 }
 
 func peekTopLevelRaw(body []byte, field string) ([]byte, bool) {
+	body = stripUTF8BOM(body)
 	i := skipWS(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return nil, false
@@ -547,20 +611,42 @@ func scanJSONString(b []byte, i int) (end int, complexKey bool, err error) {
 // skipJSONString validates a JSON string starting at b[i] == '"' and returns the
 // index immediately after the closing quote.
 func skipJSONString(b []byte, i int) (int, error) {
+	const (
+		highBits  = 0x8080808080808080
+		ones      = 0x0101010101010101
+		spaceMask = 0x2020202020202020
+		quoteMask = 0x2222222222222222
+		slashMask = 0x5C5C5C5C5C5C5C5C
+	)
 	i++
 	for i < len(b) {
-		c := b[i]
-		if c != '"' && c != '\\' && c >= 0x20 {
+		for i+8 <= len(b) {
+			w := binary.LittleEndian.Uint64(b[i:])
+			q := w ^ quoteMask
+			s := w ^ slashMask
+			if ((w | (w - spaceMask) | ((q - ones) & ^q) | ((s - ones) & ^s)) & highBits) != 0 {
+				break
+			}
+			i += 8
+		}
+		end := min(i+8, len(b))
+		for i < end {
+			c := b[i]
+			if c == '"' {
+				return i + 1, nil
+			}
+			if c == '\\' || c < 0x20 {
+				break
+			}
 			i++
+		}
+		if i == end {
 			continue
 		}
-		if c == '"' {
-			return i + 1, nil
-		}
-		if c < 0x20 {
+		if b[i] < 0x20 {
 			return 0, errInvalidJSON
 		}
-		// c == '\\'
+		// b[i] == '\\'
 		i++
 		if i >= len(b) {
 			return 0, errInvalidJSON
@@ -626,6 +712,10 @@ func skipJSONNumber(b []byte, i int) (int, error) {
 // starting at b[i] (after whitespace), using an iterative stack (zero recursion,
 // zero heap allocation up to nesting depth 64, capped at maxJSONDepth).
 func skipJSONValueBytes(b []byte, i int) (int, error) {
+	return skipJSONValueBytesDepth(b, i, maxJSONDepth)
+}
+
+func skipJSONValueBytesDepth(b []byte, i, maxDepth int) (int, error) {
 	if i >= len(b) {
 		return 0, errInvalidJSON
 	}
@@ -665,7 +755,7 @@ func skipJSONValueBytes(b []byte, i int) (int, error) {
 		}
 		switch b[i] {
 		case '{':
-			if len(stack) >= maxJSONDepth {
+			if len(stack) >= maxDepth {
 				return 0, errInvalidJSON
 			}
 			stack = append(stack, '{')
@@ -692,7 +782,7 @@ func skipJSONValueBytes(b []byte, i int) (int, error) {
 				continue
 			}
 		case '[':
-			if len(stack) >= maxJSONDepth {
+			if len(stack) >= maxDepth {
 				return 0, errInvalidJSON
 			}
 			stack = append(stack, '[')
@@ -781,6 +871,592 @@ func skipJSONValueBytes(b []byte, i int) (int, error) {
 		if len(stack) == 0 {
 			return i, nil
 		}
+	}
+}
+
+type keyEntry struct {
+	hash    uint64
+	start   int
+	end     int
+	complex bool
+}
+
+type keyHashTable struct {
+	primary  map[uint64]keyEntry
+	overflow []keyEntry
+}
+
+type scanFrame struct {
+	keyTable   *keyHashTable
+	keyStart   int
+	keyEnd     int
+	arrayIndex int
+	keyBase    int
+	keyCount   int
+	kind       byte
+	freeform   bool
+	keyComplex bool
+}
+
+// scanNestedValue validates one RFC 8259 container value starting at b[i] ('{' or '[')
+// using an iterative stack (zero recursion) and records the first duplicate or
+// case-conflicting key inside any nested object.
+func scanNestedValue(
+	b []byte,
+	i int,
+	rootHasKey bool,
+	rootKeyStart, rootKeyEnd int,
+	rootKeyComplex bool,
+	rootFreeform bool,
+	maxDepth int,
+) (end int, conflictPath string, err error) {
+	var stackBuf [initialStackCap]scanFrame
+	stack := stackBuf[:0]
+	var keyBuf [initialKeyArenaCap]keyEntry
+	keys := keyBuf[:0]
+
+	for {
+		i = skipWS(b, i)
+		if i >= len(b) {
+			return 0, "", errInvalidJSON
+		}
+		switch b[i] {
+		case '{':
+			if len(stack) >= maxDepth {
+				return 0, "", errInvalidJSON
+			}
+			i = skipWS(b, i+1)
+			if i >= len(b) {
+				return 0, "", errInvalidJSON
+			}
+			if b[i] == '}' {
+				i++
+			} else {
+				if b[i] != '"' {
+					return 0, "", errInvalidJSON
+				}
+				childFreeform := nestedChildFreeform(b, stack, rootFreeform, conflictPath == "")
+				keyStart := i
+				var keyEnd int
+				var keyComplex bool
+				if conflictPath == "" {
+					keyEnd, keyComplex, err = scanJSONString(b, i)
+				} else {
+					keyEnd, err = skipJSONString(b, i)
+				}
+				if err != nil {
+					return 0, "", err
+				}
+				i = skipWS(b, keyEnd)
+				if i >= len(b) || b[i] != ':' {
+					return 0, "", errInvalidJSON
+				}
+				i++
+				keyBase := len(keys)
+				keyCount := 0
+				if conflictPath == "" {
+					h, ok := hashNestedKey(b[keyStart:keyEnd], keyComplex, !childFreeform)
+					if !ok {
+						return 0, "", errInvalidJSON
+					}
+					keys = append(keys, keyEntry{
+						hash:    h,
+						start:   keyStart,
+						end:     keyEnd,
+						complex: keyComplex,
+					})
+					keyCount = 1
+				}
+				stack = append(stack, scanFrame{
+					kind:       '{',
+					freeform:   childFreeform,
+					keyStart:   keyStart,
+					keyEnd:     keyEnd,
+					keyComplex: keyComplex,
+					keyBase:    keyBase,
+					keyCount:   keyCount,
+				})
+				continue
+			}
+		case '[':
+			if len(stack) >= maxDepth {
+				return 0, "", errInvalidJSON
+			}
+			i = skipWS(b, i+1)
+			if i >= len(b) {
+				return 0, "", errInvalidJSON
+			}
+			if b[i] == ']' {
+				i++
+			} else {
+				childFreeform := nestedChildFreeform(b, stack, rootFreeform, conflictPath == "")
+				stack = append(stack, scanFrame{
+					kind:     '[',
+					freeform: childFreeform,
+				})
+				continue
+			}
+		case '"':
+			i, err = skipJSONString(b, i)
+			if err != nil {
+				return 0, "", err
+			}
+		case 't':
+			if i+4 > len(b) || b[i+1] != 'r' || b[i+2] != 'u' || b[i+3] != 'e' {
+				return 0, "", errInvalidJSON
+			}
+			i += 4
+		case 'f':
+			if i+5 > len(b) || b[i+1] != 'a' || b[i+2] != 'l' || b[i+3] != 's' || b[i+4] != 'e' {
+				return 0, "", errInvalidJSON
+			}
+			i += 5
+		case 'n':
+			if i+4 > len(b) || b[i+1] != 'u' || b[i+2] != 'l' || b[i+3] != 'l' {
+				return 0, "", errInvalidJSON
+			}
+			i += 4
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			i, err = skipJSONNumber(b, i)
+			if err != nil {
+				return 0, "", err
+			}
+		default:
+			return 0, "", errInvalidJSON
+		}
+
+		// After reading one value, close finished containers or advance to next entry.
+		for len(stack) > 0 {
+			i = skipWS(b, i)
+			if i >= len(b) {
+				return 0, "", errInvalidJSON
+			}
+			top := &stack[len(stack)-1]
+			if top.kind == '{' {
+				if b[i] == '}' {
+					i++
+					keys = keys[:top.keyBase]
+					top.keyTable = nil
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				if b[i] != ',' {
+					return 0, "", errInvalidJSON
+				}
+				i = skipWS(b, i+1)
+				if i >= len(b) || b[i] != '"' {
+					return 0, "", errInvalidJSON
+				}
+				if conflictPath != "" {
+					i, err = skipJSONString(b, i)
+					if err != nil {
+						return 0, "", err
+					}
+					i = skipWS(b, i)
+					if i >= len(b) || b[i] != ':' {
+						return 0, "", errInvalidJSON
+					}
+					i++
+					break
+				}
+				keyStart := i
+				var keyEnd int
+				var keyComplex bool
+				keyEnd, keyComplex, err = scanJSONString(b, i)
+				if err != nil {
+					return 0, "", err
+				}
+				top.keyStart = keyStart
+				top.keyEnd = keyEnd
+				top.keyComplex = keyComplex
+				var dup keyEntry
+				var found bool
+				keys, dup, found, err = recordNestedKey(b, top, keys, keyStart, keyEnd, keyComplex)
+				if err != nil {
+					return 0, "", err
+				}
+				if found {
+					conflictPath = formatConflictPath(b, rootHasKey, rootKeyStart, rootKeyEnd, rootKeyComplex, stack, dup)
+				}
+				i = skipWS(b, keyEnd)
+				if i >= len(b) || b[i] != ':' {
+					return 0, "", errInvalidJSON
+				}
+				i++
+				break
+			}
+			// top.kind == '['
+			if b[i] == ']' {
+				i++
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if b[i] != ',' {
+				return 0, "", errInvalidJSON
+			}
+			top.arrayIndex++
+			i++
+			break
+		}
+		if len(stack) == 0 {
+			return i, conflictPath, nil
+		}
+	}
+}
+
+func nestedChildFreeform(b []byte, stack []scanFrame, rootFreeform, needFreeform bool) bool {
+	if !needFreeform {
+		return false
+	}
+	if len(stack) == 0 {
+		return rootFreeform
+	}
+	parent := &stack[len(stack)-1]
+	if parent.kind == '[' || parent.freeform {
+		return parent.freeform
+	}
+	return isFreeformMember(b[parent.keyStart:parent.keyEnd], parent.keyComplex, true)
+}
+
+func recordNestedKey(
+	b []byte,
+	frame *scanFrame,
+	keys []keyEntry,
+	keyStart, keyEnd int,
+	keyComplex bool,
+) (outKeys []keyEntry, dup keyEntry, found bool, err error) {
+	fold := !frame.freeform
+	h, ok := hashNestedKey(b[keyStart:keyEnd], keyComplex, fold)
+	if !ok {
+		return keys, keyEntry{}, false, errInvalidJSON
+	}
+	entry := keyEntry{
+		hash:    h,
+		start:   keyStart,
+		end:     keyEnd,
+		complex: keyComplex,
+	}
+	if frame.keyTable == nil {
+		existing := keys[frame.keyBase : frame.keyBase+frame.keyCount]
+		for idx := range existing {
+			if existing[idx].hash == h && nestedKeyEqual(b, existing[idx], entry, fold) {
+				return keys, existing[idx], true, nil
+			}
+		}
+		if frame.keyCount < linearKeyLimit {
+			keys = append(keys, entry)
+			frame.keyCount++
+			return keys, keyEntry{}, false, nil
+		}
+		tbl := &keyHashTable{
+			primary: make(map[uint64]keyEntry, linearKeyLimit*2),
+		}
+		for idx := range existing {
+			e := existing[idx]
+			if _, exists := tbl.primary[e.hash]; exists {
+				tbl.overflow = append(tbl.overflow, e)
+			} else {
+				tbl.primary[e.hash] = e
+			}
+		}
+		if _, exists := tbl.primary[h]; exists {
+			tbl.overflow = append(tbl.overflow, entry)
+		} else {
+			tbl.primary[h] = entry
+		}
+		frame.keyTable = tbl
+		keys = keys[:frame.keyBase]
+		frame.keyCount = 0
+		return keys, keyEntry{}, false, nil
+	}
+	tbl := frame.keyTable
+	if existing, exists := tbl.primary[h]; exists {
+		if nestedKeyEqual(b, existing, entry, fold) {
+			return keys, existing, true, nil
+		}
+		for idx := range tbl.overflow {
+			if tbl.overflow[idx].hash == h && nestedKeyEqual(b, tbl.overflow[idx], entry, fold) {
+				return keys, tbl.overflow[idx], true, nil
+			}
+		}
+		tbl.overflow = append(tbl.overflow, entry)
+		return keys, keyEntry{}, false, nil
+	}
+	tbl.primary[h] = entry
+	return keys, keyEntry{}, false, nil
+}
+
+// foldRune maps every Unicode rune in a SimpleFold equivalence class to the
+// canonical (minimum code point) rune of that class, so any two runes that
+// match under strings.EqualFold produce the exact same folded rune.
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if r >= 'a' && r <= 'z' {
+			return r - ('a' - 'A')
+		}
+		return r
+	}
+	minR := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		if next < minR {
+			minR = next
+		}
+	}
+	return minR
+}
+
+func hashNestedKey(rawQuotedKey []byte, complexKey, fold bool) (uint64, bool) {
+	inner := rawQuotedKey[1 : len(rawQuotedKey)-1]
+	if !complexKey {
+		if !fold {
+			return maphash.Bytes(jsonKeyHashSeed, inner), true
+		}
+		return hashFoldedASCII(inner), true
+	}
+	if bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+		if !fold {
+			return maphash.Bytes(jsonKeyHashSeed, inner), true
+		}
+		return hashFoldedUTF8(inner), true
+	}
+	var decoded string
+	if err := json.Unmarshal(rawQuotedKey, &decoded); err != nil {
+		return 0, false
+	}
+	if !fold {
+		return maphash.String(jsonKeyHashSeed, decoded), true
+	}
+	return hashFoldedUTF8String(decoded), true
+}
+
+func hashFoldedASCII(b []byte) uint64 {
+	var buf [64]byte
+	if len(b) <= len(buf) {
+		for i, c := range b {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return maphash.Bytes(jsonKeyHashSeed, buf[:len(b)])
+	}
+	var h maphash.Hash
+	h.SetSeed(jsonKeyHashSeed)
+	for len(b) > 0 {
+		n := min(len(b), len(buf))
+		for i := 0; i < n; i++ {
+			c := b[i]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		_, _ = h.Write(buf[:n])
+		b = b[n:]
+	}
+	return h.Sum64()
+}
+
+func hashFoldedUTF8(b []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(jsonKeyHashSeed)
+	var buf [64]byte
+	n := 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		fr := foldRune(r)
+		if n+utf8.UTFMax > len(buf) {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		n += utf8.EncodeRune(buf[n:], fr)
+	}
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
+	}
+	return h.Sum64()
+}
+
+func hashFoldedUTF8String(s string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(jsonKeyHashSeed)
+	var buf [64]byte
+	n := 0
+	for _, r := range s {
+		fr := foldRune(r)
+		if n+utf8.UTFMax > len(buf) {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		n += utf8.EncodeRune(buf[n:], fr)
+	}
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
+	}
+	return h.Sum64()
+}
+
+func nestedKeyEqual(b []byte, a, c keyEntry, fold bool) bool {
+	rawA := b[a.start:a.end]
+	rawC := b[c.start:c.end]
+	if !a.complex && !c.complex {
+		innerA := rawA[1 : len(rawA)-1]
+		innerC := rawC[1 : len(rawC)-1]
+		if !fold {
+			return bytes.Equal(innerA, innerC)
+		}
+		return asciiEqualFoldBytesPair(innerA, innerC)
+	}
+	decA, okA := decodeNestedKeyString(rawA, a.complex)
+	if !okA {
+		return false
+	}
+	decC, okC := decodeNestedKeyString(rawC, c.complex)
+	if !okC {
+		return false
+	}
+	if !fold {
+		return decA == decC
+	}
+	return strings.EqualFold(decA, decC)
+}
+
+func asciiEqualFoldBytesPair(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca := a[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		cb := b[i]
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeNestedKeyString(rawQuotedKey []byte, complexKey bool) (string, bool) {
+	inner := rawQuotedKey[1 : len(rawQuotedKey)-1]
+	if !complexKey || (bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner)) {
+		return string(inner), true
+	}
+	var decoded string
+	if err := json.Unmarshal(rawQuotedKey, &decoded); err != nil {
+		return "", false
+	}
+	return decoded, true
+}
+
+func formatConflictPath(
+	b []byte,
+	rootHasKey bool,
+	rootKeyStart, rootKeyEnd int,
+	rootKeyComplex bool,
+	stack []scanFrame,
+	existing keyEntry,
+) string {
+	var sb strings.Builder
+	if rootHasKey {
+		key, _ := decodeNestedKeyString(b[rootKeyStart:rootKeyEnd], rootKeyComplex)
+		sb.WriteString(key)
+	}
+	for idx := 0; idx < len(stack)-1; idx++ {
+		fr := &stack[idx]
+		if fr.kind == '[' {
+			sb.WriteByte('[')
+			sb.WriteString(strconv.Itoa(fr.arrayIndex))
+			sb.WriteByte(']')
+			continue
+		}
+		if sb.Len() > 0 || rootHasKey {
+			sb.WriteByte('.')
+		}
+		key, _ := decodeNestedKeyString(b[fr.keyStart:fr.keyEnd], fr.keyComplex)
+		sb.WriteString(key)
+	}
+	if sb.Len() > 0 || rootHasKey {
+		sb.WriteByte('.')
+	}
+	key, _ := decodeNestedKeyString(b[existing.start:existing.end], existing.complex)
+	sb.WriteString(key)
+	return sb.String()
+}
+
+// isFreeformMember reports whether an object key introduces a freeform subtree
+// (JSON Schema property maps, tool arguments/inputs/responses, arbitrary headers/labels)
+// where nested object keys are compared case-sensitively rather than case-folded.
+// "input" and "response" are only freeform when nested (isNested == true).
+func isFreeformMember(rawQuotedKey []byte, complexKey, isNested bool) bool {
+	inner := rawQuotedKey[1 : len(rawQuotedKey)-1]
+	if !complexKey || (bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner)) {
+		return isFreeformMemberNameBytes(inner, isNested)
+	}
+	var decoded string
+	if json.Unmarshal(rawQuotedKey, &decoded) != nil {
+		return false
+	}
+	return isFreeformMemberName(decoded, isNested)
+}
+
+func isFreeformMemberNameBytes(key []byte, isNested bool) bool {
+	switch len(key) {
+	case 4:
+		return string(key) == "args" || string(key) == "enum"
+	case 5:
+		return string(key) == "$defs" || string(key) == "const" || (isNested && string(key) == "input")
+	case 6:
+		return string(key) == "labels"
+	case 7:
+		return string(key) == "default" || string(key) == "headers"
+	case 8:
+		return string(key) == "examples" || (isNested && string(key) == "response")
+	case 9:
+		return string(key) == "arguments" || string(key) == "variables"
+	case 10:
+		return string(key) == "properties"
+	case 11:
+		return string(key) == "definitions"
+	case 12:
+		return string(key) == "dependencies"
+	case 16:
+		return string(key) == "dependentSchemas"
+	case 17:
+		return string(key) == "patternProperties" || string(key) == "dependentRequired"
+	default:
+		return false
+	}
+}
+
+func isFreeformMemberName(key string, isNested bool) bool {
+	switch key {
+	case "properties",
+		"patternProperties",
+		"$defs",
+		"definitions",
+		"dependentSchemas",
+		"dependentRequired",
+		"dependencies",
+		"default",
+		"const",
+		"examples",
+		"enum",
+		"args",
+		"arguments",
+		"variables",
+		"headers",
+		"labels":
+		return true
+	case "input", "response":
+		return isNested
+	default:
+		return false
 	}
 }
 

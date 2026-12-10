@@ -13,7 +13,7 @@ import (
 // ErrConflictingModel indicates duplicate or case-conflicting top-level model keys.
 var ErrConflictingModel = errors.New("conflicting model field")
 
-// ErrConflictingField indicates duplicate or case-conflicting top-level JSON keys.
+// ErrConflictingField indicates duplicate or case-conflicting JSON keys.
 var ErrConflictingField = errors.New("conflicting JSON field")
 
 type conflictingFieldError struct {
@@ -38,6 +38,7 @@ func ConflictingTopLevelKeys(body []byte, names ...string) (string, error) {
 	if len(names) == 0 {
 		return "", nil
 	}
+	body = stripUTF8BOM(body)
 	i := skipWS(body, 0)
 	if i >= len(body) {
 		return "", nil

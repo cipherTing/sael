@@ -3,9 +3,12 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/textproto"
+	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestExtractCurrentUserText(t *testing.T) {
@@ -333,5 +336,509 @@ func TestJSONScannerEdgeCasesAndUnicodeConflicts(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("ConflictingTopLevelKeys allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestUTF8BOMStripping(t *testing.T) {
+	bom := "\xef\xbb\xbf"
+
+	// Valid BOM-prefixed payloads across all scanning entry points.
+	body := []byte(bom + `{"model":"gpt-5","type":"response.created","input":"hello"}`)
+	var parsed ParsedJSON
+	if err := ParseJSONInto(body, &parsed); err != nil {
+		t.Fatalf("ParseJSONInto with BOM failed: %v", err)
+	}
+	if !parsed.IsObject() || parsed.NestedConflict() != "" {
+		t.Fatalf("unexpected ParsedJSON state: isObject=%v nested=%q", parsed.IsObject(), parsed.NestedConflict())
+	}
+	if model, err := ExtractModel("/v1/responses", "application/json", body); err != nil || model != "gpt-5" {
+		t.Fatalf("ExtractModel with BOM got model=%q err=%v", model, err)
+	}
+	if req, err := Extract("/v1/responses", body); err != nil || req.Model != "gpt-5" || req.Text != "hello" {
+		t.Fatalf("Extract with BOM got %+v err=%v", req, err)
+	}
+	if conflict, err := ConflictingTopLevelKeys(body, guardedTopLevelKeys...); err != nil || conflict != "" {
+		t.Fatalf("ConflictingTopLevelKeys with BOM got conflict=%q err=%v", conflict, err)
+	}
+	if typ, ok := PeekTopLevelString(body, "type"); !ok || typ != "response.created" {
+		t.Fatalf("PeekTopLevelString with BOM got typ=%q ok=%v", typ, ok)
+	}
+	if typ, ok := PeekTopLevelStringFold(body, "type", "response.created", "error"); !ok || typ != "response.created" {
+		t.Fatalf("PeekTopLevelStringFold with BOM got typ=%q ok=%v", typ, ok)
+	}
+
+	// BOM + whitespace and BOM + null.
+	if req, err := Extract("/v1/responses", []byte(bom+"  \n\t{\"model\":\"gpt-5\",\"input\":\"hi\"}")); err != nil || req.Text != "hi" {
+		t.Fatalf("Extract BOM+ws got %+v err=%v", req, err)
+	}
+	if req, err := Extract("/v1/responses", []byte(bom+"null")); err != nil || req.Text != "" {
+		t.Fatalf("Extract BOM+null got %+v err=%v", req, err)
+	}
+
+	// BOM + top-level and nested conflicts still caught.
+	conflictModel := []byte(bom + `{"model":"gpt-5","Model":"safe","input":"hi"}`)
+	if conflict, err := ConflictingTopLevelKeys(conflictModel, guardedTopLevelKeys...); err != nil || conflict != "model" {
+		t.Fatalf("ConflictingTopLevelKeys BOM conflict got %q err=%v", conflict, err)
+	}
+	if _, err := ExtractModel("/v1/responses", "application/json", conflictModel); !errors.Is(err, ErrConflictingModel) {
+		t.Fatalf("ExtractModel BOM conflict err=%v, want ErrConflictingModel", err)
+	}
+	conflictNested := []byte(bom + `{"model":"gpt-5","input":[{"role":"user","Role":"assistant","content":"hi"}]}`)
+	if _, err := Extract("/v1/responses", conflictNested); !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("Extract BOM nested conflict err=%v, want ErrConflictingField", err)
+	}
+
+	// Double BOM, whitespace before BOM, truncated BOM, and BOM-only must be rejected.
+	invalidBOMs := [][]byte{
+		[]byte(bom + bom + `{"model":"gpt-5"}`),
+		[]byte(" " + bom + `{"model":"gpt-5"}`),
+		[]byte("\xef\xbb" + `{"model":"gpt-5"}`),
+		[]byte(bom),
+	}
+	for _, raw := range invalidBOMs {
+		if err := ParseJSONInto(raw, &parsed); err == nil {
+			t.Fatalf("ParseJSONInto(%q) unexpectedly succeeded", raw)
+		}
+		if _, err := ExtractModel("/v1/responses", "application/json", raw); err == nil {
+			t.Fatalf("ExtractModel(%q) unexpectedly succeeded", raw)
+		}
+		if _, ok := PeekTopLevelString(raw, "model"); ok {
+			t.Fatalf("PeekTopLevelString(%q) unexpectedly succeeded", raw)
+		}
+		if _, ok := PeekTopLevelStringFold(raw, "model", "gpt-5"); ok {
+			t.Fatalf("PeekTopLevelStringFold(%q) unexpectedly succeeded", raw)
+		}
+	}
+	if _, err := ConflictingTopLevelKeys([]byte(bom+bom+`{"model":"gpt-5"}`), "model"); err == nil {
+		t.Fatal("ConflictingTopLevelKeys accepted double BOM")
+	}
+}
+
+func TestNestedKeyConflictDetection(t *testing.T) {
+	cases := []struct {
+		name     string
+		path     string
+		body     string
+		wantPath string
+	}{
+		{
+			name:     "responses_input_role_case_variant",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","input":[{"role":"user","Role":"assistant","content":"hi"}]}`,
+			wantPath: "input[0].role",
+		},
+		{
+			name:     "responses_input_text_exact_dup",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","input":[{"type":"input_text","text":"safe","text":"evil"}]}`,
+			wantPath: "input[0].text",
+		},
+		{
+			name:     "responses_input_nested_content_text",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","input":[{"role":"user","content":[{"type":"input_text","text":"safe","Text":"evil"}]}]}`,
+			wantPath: "input[0].content[0].text",
+		},
+		{
+			name:     "chat_messages_role_case_variant",
+			path:     "/v1/chat/completions",
+			body:     `{"model":"gpt-5","messages":[{"role":"user","Role":"system","content":"hi"}]}`,
+			wantPath: "messages[0].role",
+		},
+		{
+			name:     "chat_messages_second_item_text",
+			path:     "/v1/chat/completions",
+			body:     `{"model":"gpt-5","messages":[{"role":"user","content":"ok"},{"text":"a","Text":"b"}]}`,
+			wantPath: "messages[1].text",
+		},
+		{
+			name:     "anthropic_metadata_user_id",
+			path:     "/v1/messages",
+			body:     `{"model":"claude-3","metadata":{"user_id":"a","User_Id":"b"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantPath: "metadata.user_id",
+		},
+		{
+			name:     "responses_conversation_id",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","conversation":{"id":"c1","ID":"c2"},"input":"hi"}`,
+			wantPath: "conversation.id",
+		},
+		{
+			name:     "ws_session_model",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","type":"session.update","session":{"model":"gpt-5","Model":"safe"}}`,
+			wantPath: "session.model",
+		},
+		{
+			name:     "top_level_response_not_freeform",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","response":{"id":"r1","ID":"r2"},"input":"hi"}`,
+			wantPath: "response.id",
+		},
+		{
+			name:     "unicode_escape_nested_role",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","input":[{"role":"user","\u0052ole":"assistant","content":"hi"}]}`,
+			wantPath: "input[0].role",
+		},
+		{
+			name:     "unicode_kelvin_escape_nested",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","metadata":{"key":"a","\u212aey":"b"},"input":"hi"}`,
+			wantPath: "metadata.key",
+		},
+		{
+			name:     "unicode_kelvin_raw_utf8_nested",
+			path:     "/v1/responses",
+			body:     "{\"model\":\"gpt-5\",\"metadata\":{\"key\":\"a\",\"\u212aey\":\"b\"},\"input\":\"hi\"}",
+			wantPath: "metadata.key",
+		},
+		{
+			name:     "unicode_long_s_escape_nested",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","metadata":{"status":"a","\u017ftatus":"b"},"input":"hi"}`,
+			wantPath: "metadata.status",
+		},
+		{
+			name:     "unicode_long_s_raw_utf8_nested",
+			path:     "/v1/responses",
+			body:     "{\"model\":\"gpt-5\",\"metadata\":{\"status\":\"a\",\"\u017ftatus\":\"b\"},\"input\":\"hi\"}",
+			wantPath: "metadata.status",
+		},
+		{
+			name:     "surrogate_pair_matches_raw_emoji",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","metadata":{"😀":1,"\uD83D\uDE00":2},"input":"hi"}`,
+			wantPath: "metadata.😀",
+		},
+		{
+			name:     "long_key_over_64_bytes_folded_and_escaped",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5","metadata":{"` + strings.Repeat("a", 80) + `":1,"\u0041` + strings.Repeat("A", 79) + `":2},"input":"hi"}`,
+			wantPath: "metadata." + strings.Repeat("a", 80),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed ParsedJSON
+			if err := ParseJSONInto([]byte(tc.body), &parsed); err != nil {
+				t.Fatalf("ParseJSONInto failed: %v", err)
+			}
+			if got := parsed.NestedConflict(); got != tc.wantPath {
+				t.Fatalf("NestedConflict()=%q, want %q", got, tc.wantPath)
+			}
+			// ExtractModelParsed / ExtractModel must NOT reject nested conflicts alone
+			// (preserves no_scene routing when top-level model is unambiguous).
+			if model, err := ExtractModelParsed(&parsed); err != nil || model == "" {
+				t.Fatalf("ExtractModelParsed rejected nested conflict: model=%q err=%v", model, err)
+			}
+			if _, err := ExtractParsed(tc.path, &parsed); !errors.Is(err, ErrConflictingField) {
+				t.Fatalf("ExtractParsed err=%v, want ErrConflictingField", err)
+			} else if errors.Is(err, ErrConflictingModel) {
+				t.Fatalf("nested conflict %q unexpectedly matched ErrConflictingModel: %v", tc.wantPath, err)
+			}
+		})
+	}
+
+	// Nil receiver safety and ParsedJSON reuse reset.
+	var nilParsed *ParsedJSON
+	if nilParsed.NestedConflict() != "" {
+		t.Fatal("nil ParsedJSON.NestedConflict() must be empty")
+	}
+	var reused ParsedJSON
+	if err := ParseJSONInto([]byte(`{"model":"gpt-5","metadata":{"a":1,"A":2}}`), &reused); err != nil || reused.NestedConflict() != "metadata.a" {
+		t.Fatalf("first scan got nested=%q err=%v", reused.NestedConflict(), err)
+	}
+	if err := ParseJSONInto([]byte(`{"model":"gpt-5","metadata":{"a":1,"b":2}}`), &reused); err != nil || reused.NestedConflict() != "" {
+		t.Fatalf("reused scan did not clear NestedConflict: nested=%q err=%v", reused.NestedConflict(), err)
+	}
+
+	// Top-level array nested conflict.
+	var arrParsed ParsedJSON
+	if err := ParseJSONInto([]byte(`[{"role":"user","Role":"assistant"}]`), &arrParsed); err != nil || arrParsed.NestedConflict() != "[0].role" {
+		t.Fatalf("top-level array got nested=%q err=%v", arrParsed.NestedConflict(), err)
+	}
+
+	// Top-level guarded conflict takes precedence over nested conflict in ExtractParsed.
+	_, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","input":[{"role":"user","Role":"assistant"}],"Model":"safe"}`))
+	if !errors.Is(err, ErrConflictingModel) || !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("top-level model conflict precedence err=%v, want ErrConflictingModel & ErrConflictingField", err)
+	}
+
+	// Malformed JSON after an earlier nested conflict must still return a syntax error.
+	if err := ParseJSONInto([]byte(`{"model":"gpt-5","input":[{"role":"user","Role":"assistant"}],"broken":[1,2`), &reused); err == nil {
+		t.Fatal("expected syntax error for truncated JSON after nested conflict")
+	}
+}
+
+func TestFreeformMembersExemption(t *testing.T) {
+	unconditional := []string{
+		"properties",
+		"patternProperties",
+		"$defs",
+		"definitions",
+		"dependentSchemas",
+		"dependentRequired",
+		"dependencies",
+		"default",
+		"const",
+		"examples",
+		"enum",
+		"args",
+		"arguments",
+		"variables",
+		"headers",
+		"labels",
+	}
+
+	for _, member := range unconditional {
+		t.Run("unconditional_"+member, func(t *testing.T) {
+			// Case-variants allowed inside freeform subtree (both direct and deeply nested).
+			allowBody := fmt.Sprintf(`{"model":"gpt-5","input":"hi",%q:{"id":1,"ID":2,"nested":[{"k":"a","\u212a":"b"}]}}`, member)
+			var parsed ParsedJSON
+			if err := ParseJSONInto([]byte(allowBody), &parsed); err != nil {
+				t.Fatalf("ParseJSONInto failed: %v", err)
+			}
+			if got := parsed.NestedConflict(); got != "" {
+				t.Fatalf("%s falsely rejected case-variant keys: conflict=%q", member, got)
+			}
+			if _, err := ExtractParsed("/v1/responses", &parsed); err != nil {
+				t.Fatalf("%s ExtractParsed failed: %v", member, err)
+			}
+
+			// Exact duplicates still rejected inside freeform subtree.
+			dupBody := fmt.Sprintf(`{"model":"gpt-5","input":"hi",%q:{"id":1,"id":2}}`, member)
+			if err := ParseJSONInto([]byte(dupBody), &parsed); err != nil {
+				t.Fatalf("ParseJSONInto dup failed: %v", err)
+			}
+			wantPath := member + ".id"
+			if got := parsed.NestedConflict(); got != wantPath {
+				t.Fatalf("%s exact dup got conflict=%q, want %q", member, got, wantPath)
+			}
+			if _, err := ExtractParsed("/v1/responses", &parsed); !errors.Is(err, ErrConflictingField) {
+				t.Fatalf("%s exact dup ExtractParsed err=%v, want ErrConflictingField", member, err)
+			}
+
+			// Escaped exact duplicate ("\u0069d" == "id") still rejected inside freeform subtree.
+			escDupBody := fmt.Sprintf(`{"model":"gpt-5","input":"hi",%q:{"id":1,"\u0069d":2}}`, member)
+			if err := ParseJSONInto([]byte(escDupBody), &parsed); err != nil {
+				t.Fatalf("ParseJSONInto escaped dup failed: %v", err)
+			}
+			if got := parsed.NestedConflict(); got != wantPath {
+				t.Fatalf("%s escaped exact dup got conflict=%q, want %q", member, got, wantPath)
+			}
+		})
+	}
+
+	// JSON Schema inside tools[].function.parameters.properties allows id vs ID, rejects id vs id.
+	toolAllow := `{"model":"gpt-5","input":"hi","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"id":{"type":"string"},"ID":{"type":"integer"}}}}}]}`
+	if _, err := Extract("/v1/responses", []byte(toolAllow)); err != nil {
+		t.Fatalf("tool schema with id/ID rejected: %v", err)
+	}
+	toolDup := `{"model":"gpt-5","input":"hi","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"id":{"type":"string"},"id":{"type":"integer"}}}}}]}`
+	if _, err := Extract("/v1/responses", []byte(toolDup)); !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("tool schema with exact duplicate id err=%v, want ErrConflictingField", err)
+	}
+
+	// Escaped freeform member key ("\u0070roperties") also recognized.
+	if _, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","input":"hi","\u0070roperties":{"id":1,"ID":2}}`)); err != nil {
+		t.Fatalf("escaped properties member rejected: %v", err)
+	}
+
+	// Case-conflicting freeform member keys themselves still conflict in their non-freeform parent.
+	var parsed ParsedJSON
+	if err := ParseJSONInto([]byte(`{"model":"gpt-5","input":"hi","tools":[{"parameters":{"properties":{"id":1},"Properties":{"id":2}}}]}`), &parsed); err != nil {
+		t.Fatalf("ParseJSONInto failed: %v", err)
+	}
+	if got := parsed.NestedConflict(); got != "tools[0].parameters.properties" {
+		t.Fatalf("conflicting properties/Properties got %q, want tools[0].parameters.properties", got)
+	}
+
+	// Non-top-level "input" (e.g. Anthropic tool_use.input) is freeform; top-level "input" is NOT.
+	anthropicToolUse := `{"model":"claude-3","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"db","input":{"id":1,"ID":2}}]},{"role":"user","content":"next"}]}`
+	if _, err := Extract("/v1/messages", []byte(anthropicToolUse)); err != nil {
+		t.Fatalf("nested tool_use.input id/ID rejected: %v", err)
+	}
+	anthropicToolUseDup := `{"model":"claude-3","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"db","input":{"id":1,"id":2}}]},{"role":"user","content":"next"}]}`
+	if err := ParseJSONInto([]byte(anthropicToolUseDup), &parsed); err != nil || parsed.NestedConflict() != "messages[0].content[0].input.id" {
+		t.Fatalf("nested tool_use.input exact dup got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if _, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","input":{"id":1,"ID":2}}`)); !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("top-level input id/ID err=%v, want ErrConflictingField", err)
+	}
+
+	// Non-top-level "response" (e.g. Gemini functionResponse.response) is freeform; top-level "response" is NOT.
+	geminiFuncResp := `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"fn","response":{"id":1,"ID":2}}}]}]}`
+	if _, err := Extract("/v1beta/models/gemini-2.5-pro:generateContent", []byte(geminiFuncResp)); err != nil {
+		t.Fatalf("nested functionResponse.response id/ID rejected: %v", err)
+	}
+	geminiFuncRespDup := `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"fn","response":{"id":1,"id":2}}}]}]}`
+	if err := ParseJSONInto([]byte(geminiFuncRespDup), &parsed); err != nil || parsed.NestedConflict() != "contents[0].parts[0].functionResponse.response.id" {
+		t.Fatalf("nested functionResponse.response exact dup got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if _, err := Extract("/v1/responses", []byte(`{"model":"gpt-5","response":{"id":1,"ID":2},"input":"hi"}`)); !errors.Is(err, ErrConflictingField) {
+		t.Fatalf("top-level response id/ID err=%v, want ErrConflictingField", err)
+	}
+}
+
+func TestNestedScannerMapPromotionDeepNestingAndFoldInvariant(t *testing.T) {
+	// Verify >32 keys per nested object promotes cleanly from linear buffer to map.
+	buildLargeObject := func(count int, extra string) []byte {
+		var sb strings.Builder
+		sb.WriteString(`{"model":"gpt-5","input":"hi","meta":{`)
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"key_%03d":{"child_a":1,"child_b":2}`, i)
+		}
+		if extra != "" {
+			sb.WriteByte(',')
+			sb.WriteString(extra)
+		}
+		sb.WriteString(`},"after":{"ok":true}}`)
+		return []byte(sb.String())
+	}
+
+	var parsed ParsedJSON
+	if err := ParseJSONInto(buildLargeObject(64, ""), &parsed); err != nil || parsed.NestedConflict() != "" {
+		t.Fatalf("64-key clean object got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if err := ParseJSONInto(buildLargeObject(32, `"KEY_000":1`), &parsed); err != nil || parsed.NestedConflict() != "meta.key_000" {
+		t.Fatalf("boundary 33rd key conflict got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if err := ParseJSONInto(buildLargeObject(50, `"KEY_005":1`), &parsed); err != nil || parsed.NestedConflict() != "meta.key_005" {
+		t.Fatalf("post-promotion conflict with early key got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if err := ParseJSONInto(buildLargeObject(50, `"KEY_042":1`), &parsed); err != nil || parsed.NestedConflict() != "meta.key_042" {
+		t.Fatalf("post-promotion conflict with late key got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	if err := ParseJSONInto(buildLargeObject(50, `"\u212aey_049":1`), &parsed); err != nil || parsed.NestedConflict() != "meta.key_049" {
+		t.Fatalf("post-promotion Unicode Kelvin conflict got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+
+	// Freeform object with >32 keys allows case variants and rejects exact duplicates.
+	var freeSB strings.Builder
+	freeSB.WriteString(`{"model":"gpt-5","input":"hi","properties":{`)
+	for i := 0; i < 40; i++ {
+		if i > 0 {
+			freeSB.WriteByte(',')
+		}
+		fmt.Fprintf(&freeSB, `"id_%02d":1,"ID_%02d":2`, i, i)
+	}
+	freeSB.WriteString(`}}`)
+	if err := ParseJSONInto([]byte(freeSB.String()), &parsed); err != nil || parsed.NestedConflict() != "" {
+		t.Fatalf("80-key freeform case variants got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	freeDup := strings.TrimSuffix(freeSB.String(), `}}`) + `,"id_35":3}}`
+	if err := ParseJSONInto([]byte(freeDup), &parsed); err != nil || parsed.NestedConflict() != "properties.id_35" {
+		t.Fatalf("80-key freeform exact dup got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+
+	// Deep nesting: 200 levels clean & conflicting, 5000 levels no stack overflow, >maxJSONDepth rejected.
+	const deep = 200
+	deepClean := strings.Repeat(`{"a":`, deep) + `{"x":1,"y":2}` + strings.Repeat(`}`, deep)
+	if err := ParseJSONInto([]byte(deepClean), &parsed); err != nil || parsed.NestedConflict() != "" {
+		t.Fatalf("deep clean got nested=%q err=%v", parsed.NestedConflict(), err)
+	}
+	deepConflict := strings.Repeat(`{"a":`, deep) + `{"x":1,"X":2}` + strings.Repeat(`}`, deep)
+	wantDeepPath := strings.Repeat("a.", deep) + "x"
+	if err := ParseJSONInto([]byte(deepConflict), &parsed); err != nil || parsed.NestedConflict() != wantDeepPath {
+		t.Fatalf("deep conflict got nested=%q err=%v, want %q", parsed.NestedConflict(), err, wantDeepPath)
+	}
+	veryDeep := `{"a":` + strings.Repeat(`[`, 5000) + strings.Repeat(`]`, 5000) + `}`
+	if err := ParseJSONInto([]byte(veryDeep), &parsed); err != nil {
+		t.Fatalf("5000-deep array failed: %v", err)
+	}
+	tooDeep := strings.Repeat(`[`, maxJSONDepth+1) + strings.Repeat(`]`, maxJSONDepth+1)
+	if err := ParseJSONInto([]byte(tooDeep), &parsed); err == nil {
+		t.Fatal("expected errInvalidJSON for depth > maxJSONDepth")
+	}
+	tooDeepObj := strings.Repeat(`{"a":`, maxJSONDepth+1) + `1` + strings.Repeat(`}`, maxJSONDepth+1)
+	if err := ParseJSONInto([]byte(tooDeepObj), &parsed); err == nil {
+		t.Fatal("expected errInvalidJSON for object depth > maxJSONDepth")
+	}
+
+	// Exhaustive foldRune equivalence-class invariant across all Unicode runes.
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		fr := foldRune(r)
+		if foldRune(fr) != fr {
+			t.Fatalf("foldRune not idempotent for U+%04X: fold=%U fold2=%U", r, fr, foldRune(fr))
+		}
+		if next := unicode.SimpleFold(r); foldRune(next) != fr {
+			t.Fatalf("foldRune mismatch across SimpleFold for U+%04X -> U+%04X: %U vs %U", r, next, fr, foldRune(next))
+		}
+	}
+
+	// Verify 0-alloc fast path on realistic /v1/responses payload with nested messages, tools/properties, metadata, and BOM.
+	realistic := []byte(`{"model":"gpt-5","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hello world"}]}],"temperature":0.7,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"},"ID":{"type":"integer"}}}}}],"metadata":{"user_id":"u_123"}}`)
+	realisticBOM := append([]byte{0xEF, 0xBB, 0xBF}, realistic...)
+	for name, payload := range map[string][]byte{
+		"plain": realistic,
+		"bom":   realisticBOM,
+	} {
+		if allocs := testing.AllocsPerRun(50, func() {
+			if err := ParseJSONInto(payload, &parsed); err != nil || parsed.NestedConflict() != "" {
+				t.Fatalf("ParseJSONInto(%s) err=%v nested=%q", name, err, parsed.NestedConflict())
+			}
+		}); allocs != 0 {
+			t.Fatalf("ParseJSONInto(%s) allocated %.1f times, want 0", name, allocs)
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			if conflict, err := ConflictingTopLevelKeys(payload, guardedTopLevelKeys...); err != nil || conflict != "" {
+				t.Fatalf("ConflictingTopLevelKeys(%s) conflict=%q err=%v", name, conflict, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("ConflictingTopLevelKeys(%s) allocated %.1f times, want 0", name, allocs)
+		}
+	}
+	deltaBOM := []byte("\xef\xbb\xbf" + `{"type":"response.output_text.delta","sequence_number":1,"delta":"hi"}`)
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, ok := PeekTopLevelStringFold(deltaBOM, "type", "response.created", "response.completed", "error"); ok {
+			t.Fatal("unexpected match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("PeekTopLevelStringFold(bom) allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestSkipJSONStringSWARBoundaries(t *testing.T) {
+	// Test control chars (0x00..0x1F), valid boundary bytes (0x20, 0x7F, 0x80),
+	// quotes, and escapes at every byte offset 0..15 across 8-byte SWAR lanes.
+	for offset := 0; offset < 16; offset++ {
+		prefix := strings.Repeat("a", offset)
+		suffix := strings.Repeat("b", 16-offset)
+		for ctrl := byte(0); ctrl < 0x20; ctrl++ {
+			raw := append([]byte(`"`+prefix), ctrl)
+			raw = append(raw, []byte(suffix+`"`)...)
+			if _, err := skipJSONString(raw, 0); err == nil {
+				t.Fatalf("offset=%d ctrl=0x%02x unexpectedly accepted", offset, ctrl)
+			}
+		}
+		for _, okByte := range []byte{0x20, 0x21, 0x23, 0x5B, 0x5D, 0x7F, 0xC2} {
+			raw := append([]byte(`"`+prefix), okByte)
+			raw = append(raw, []byte(suffix+`"`)...)
+			if end, err := skipJSONString(raw, 0); err != nil || end != len(raw) {
+				t.Fatalf("offset=%d byte=0x%02x got end=%d err=%v, want %d", offset, okByte, end, err, len(raw))
+			}
+		}
+		esc := []byte(`"` + prefix + `\"` + suffix + `"`)
+		if end, err := skipJSONString(esc, 0); err != nil || end != len(esc) {
+			t.Fatalf("offset=%d escaped quote got end=%d err=%v", offset, end, err)
+		}
+		badEsc := []byte(`"` + prefix + `\x` + suffix + `"`)
+		if _, err := skipJSONString(badEsc, 0); err == nil {
+			t.Fatalf("offset=%d invalid escape accepted", offset)
+		}
+		unterm := []byte(`"` + prefix)
+		if _, err := skipJSONString(unterm, 0); err == nil {
+			t.Fatalf("offset=%d unterminated string accepted", offset)
+		}
+	}
+	// Mixed UTF-8 + long ASCII string.
+	mixed := []byte(`"你好` + strings.Repeat("x", 1024) + `世界\n` + strings.Repeat("y", 1024) + `"`)
+	if end, err := skipJSONString(mixed, 0); err != nil || end != len(mixed) {
+		t.Fatalf("mixed UTF-8 string got end=%d err=%v, want %d", end, err, len(mixed))
 	}
 }
