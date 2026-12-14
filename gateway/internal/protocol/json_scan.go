@@ -68,6 +68,8 @@ const (
 	FieldQuality
 	FieldN
 	FieldOutputFormat
+	FieldSystemInstruction
+	FieldGenerationConfig
 	jsonFieldCount
 )
 
@@ -106,6 +108,8 @@ var fieldNames = [jsonFieldCount]string{
 	FieldQuality:             "quality",
 	FieldN:                   "n",
 	FieldOutputFormat:        "output_format",
+	FieldSystemInstruction:   "systemInstruction",
+	FieldGenerationConfig:    "generationConfig",
 }
 
 // Field bitmasks for single-instruction duplicate/case-conflict checks.
@@ -116,6 +120,7 @@ const (
 		(1 << FieldPrompt) |
 		(1 << FieldContents) |
 		(1 << FieldInstructions) |
+		(1 << FieldSystemInstruction) |
 		(1 << FieldPreviousResponseID) |
 		(1 << FieldConversation) |
 		(1 << FieldConversationID) |
@@ -138,8 +143,10 @@ const (
 		(1 << FieldMetadata)
 
 	TranscriptMask uint64 = (1 << FieldInstructions) |
+		(1 << FieldSystemInstruction) |
 		(1 << FieldInput) |
 		(1 << FieldMessages) |
+		(1 << FieldContents) |
 		SessionIDMask
 
 	WSTranscriptMask uint64 = (1 << FieldInstructions) |
@@ -462,6 +469,153 @@ func peekTopLevelRaw(body []byte, field string) ([]byte, bool) {
 		return nil, false
 	}
 	return rawMatch, true
+}
+
+// ForEachJSONArrayElement iterates over top-level elements of a JSON array
+// without copying element bytes. It returns false if raw is not a valid JSON
+// array; returning false from fn stops iteration early and returns true.
+func ForEachJSONArrayElement(raw []byte, fn func(valRaw []byte) bool) bool {
+	raw = stripUTF8BOM(raw)
+	i := skipWS(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return false
+	}
+	i = skipWS(raw, i+1)
+	if i >= len(raw) {
+		return false
+	}
+	if raw[i] == ']' {
+		return skipWS(raw, i+1) == len(raw)
+	}
+	for {
+		valStart := i
+		valEnd, err := skipJSONValueBytes(raw, valStart)
+		if err != nil {
+			return false
+		}
+		if !fn(raw[valStart:valEnd]) {
+			return true
+		}
+		i = skipWS(raw, valEnd)
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] == ',' {
+			i = skipWS(raw, i+1)
+			continue
+		}
+		if raw[i] == ']' {
+			return skipWS(raw, i+1) == len(raw)
+		}
+		return false
+	}
+}
+
+// SplitJSONArray splits a JSON array into zero-copy element slices.
+func SplitJSONArray(raw []byte) ([]json.RawMessage, bool) {
+	raw = stripUTF8BOM(raw)
+	i := skipWS(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return nil, false
+	}
+	i = skipWS(raw, i+1)
+	if i >= len(raw) {
+		return nil, false
+	}
+	if raw[i] == ']' {
+		if skipWS(raw, i+1) != len(raw) {
+			return nil, false
+		}
+		return []json.RawMessage{}, true
+	}
+	out := make([]json.RawMessage, 0, 8)
+	for {
+		valStart := i
+		valEnd, err := skipJSONValueBytes(raw, valStart)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, raw[valStart:valEnd])
+		i = skipWS(raw, valEnd)
+		if i >= len(raw) {
+			return nil, false
+		}
+		if raw[i] == ',' {
+			i = skipWS(raw, i+1)
+			continue
+		}
+		if raw[i] == ']' {
+			if skipWS(raw, i+1) != len(raw) {
+				return nil, false
+			}
+			return out, true
+		}
+		return nil, false
+	}
+}
+
+// ForEachJSONObjectField iterates over top-level fields of a JSON object
+// without heap allocations, passing zero-copy key (including quotes), whether
+// the key contains escapes or non-ASCII bytes, and trimmed value slices.
+func ForEachJSONObjectField(raw []byte, fn func(keyRaw []byte, complexKey bool, valRaw []byte) bool) bool {
+	raw = stripUTF8BOM(raw)
+	i := skipWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false
+	}
+	i = skipWS(raw, i+1)
+	if i >= len(raw) {
+		return false
+	}
+	if raw[i] == '}' {
+		return skipWS(raw, i+1) == len(raw)
+	}
+	for {
+		if i >= len(raw) || raw[i] != '"' {
+			return false
+		}
+		keyStart := i
+		keyEnd, complexKey, err := scanJSONString(raw, i)
+		if err != nil {
+			return false
+		}
+		i = skipWS(raw, keyEnd)
+		if i >= len(raw) || raw[i] != ':' {
+			return false
+		}
+		valStart := skipWS(raw, i+1)
+		if valStart >= len(raw) {
+			return false
+		}
+		valEnd, err := skipJSONValueBytes(raw, valStart)
+		if err != nil {
+			return false
+		}
+		if !fn(raw[keyStart:keyEnd], complexKey, raw[valStart:valEnd]) {
+			return true
+		}
+		i = skipWS(raw, valEnd)
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] == ',' {
+			i = skipWS(raw, i+1)
+			continue
+		}
+		if raw[i] == '}' {
+			return skipWS(raw, i+1) == len(raw)
+		}
+		return false
+	}
+}
+
+// IsValidJSONNumber reports whether raw is a complete RFC 8259 JSON number.
+func IsValidJSONNumber(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	end, err := skipJSONNumber(raw, 0)
+	return err == nil && end == len(raw)
 }
 
 func isASCIIBytes(b []byte) bool {
@@ -1653,6 +1807,12 @@ func matchKnownField(rawQuotedKey []byte, complexKey bool) (id FieldID, exact, m
 				return FieldID(i), decoded == name, true
 			}
 		}
+		if strings.EqualFold(decoded, "system_instruction") {
+			return FieldSystemInstruction, decoded == "system_instruction", true
+		}
+		if strings.EqualFold(decoded, "generation_config") {
+			return FieldGenerationConfig, decoded == "generation_config", true
+		}
 		return 0, false, false
 	}
 	key := rawQuotedKey[1 : len(rawQuotedKey)-1]
@@ -1754,10 +1914,21 @@ func matchKnownField(rawQuotedKey []byte, complexKey bool) (id FieldID, exact, m
 			return FieldPromptCacheKey, string(key) == "prompt_cache_key", true
 		case asciiEqualFoldBytes(key, "reasoning_effort"):
 			return FieldReasoningEffort, string(key) == "reasoning_effort", true
+		case asciiEqualFoldBytes(key, "generationconfig"):
+			return FieldGenerationConfig, string(key) == "generationConfig", true
 		}
 	case 17:
-		if asciiEqualFoldBytes(key, "max_output_tokens") {
+		switch {
+		case asciiEqualFoldBytes(key, "max_output_tokens"):
 			return FieldMaxOutputTokens, string(key) == "max_output_tokens", true
+		case asciiEqualFoldBytes(key, "systeminstruction"):
+			return FieldSystemInstruction, string(key) == "systemInstruction", true
+		case asciiEqualFoldBytes(key, "generation_config"):
+			return FieldGenerationConfig, string(key) == "generation_config", true
+		}
+	case 18:
+		if asciiEqualFoldBytes(key, "system_instruction") {
+			return FieldSystemInstruction, string(key) == "system_instruction", true
 		}
 	case 20:
 		if asciiEqualFoldBytes(key, "previous_response_id") {

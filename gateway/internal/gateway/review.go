@@ -27,7 +27,9 @@ func (s *Server) observeIngress(ctx context.Context, c Count) {
 	if sampler, ok := s.Store.(interface {
 		ObserveIngress(context.Context, Count) error
 	}); ok {
-		if err := sampler.ObserveIngress(ctx, c); err != nil {
+		obsCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := sampler.ObserveIngress(obsCtx, c); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("record ingress rate failed", "error", err)
 		}
 	}

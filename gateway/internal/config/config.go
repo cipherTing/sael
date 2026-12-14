@@ -15,6 +15,7 @@ import (
 // Config contains the deployment settings needed to start the gateway.
 type Config struct {
 	MaxRequestBodySize      int64
+	MaxInFlightBodyBytes    int64
 	MaxHeaderBytes          int
 	ReadHeaderTimeout       time.Duration
 	IdleTimeout             time.Duration
@@ -145,6 +146,7 @@ func Load(getenv func(string) string) (Config, error) {
 		c.JevMaxInputChars = value
 	}
 	c.MaxRequestBodySize = 256 << 20
+	c.MaxInFlightBodyBytes = 512 << 20
 	c.MaxHeaderBytes = 64 << 10
 	c.ReadHeaderTimeout = 10 * time.Second
 	c.IdleTimeout = 120 * time.Second
@@ -179,6 +181,13 @@ func Load(getenv func(string) string) (Config, error) {
 			return c, errors.New("MAX_REQUEST_BODY_SIZE must be a positive byte count")
 		}
 		c.MaxRequestBodySize = value
+	}
+	if raw := getenv("MAX_INFLIGHT_BODY_BYTES"); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value <= 0 {
+			return c, errors.New("MAX_INFLIGHT_BODY_BYTES must be a positive byte count")
+		}
+		c.MaxInFlightBodyBytes = value
 	}
 	return c, nil
 }

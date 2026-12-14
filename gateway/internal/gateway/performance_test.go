@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -157,6 +158,69 @@ func BenchmarkWSTurnModeration(b *testing.B) {
 				forward, blockErr := s.handleWSTurnParsed(ctx, req, state, wsState, websocket.MessageText, payload, &parsed, nil)
 				if !forward || blockErr != nil {
 					b.Fatalf("unexpected block: forward=%v blockErr=%+v", forward, blockErr)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReadRequestBody(b *testing.B) {
+	for _, sizeMB := range []int{1, 16, 48} {
+		size := sizeMB << 20
+		payload := bytes.Repeat([]byte("a"), size)
+		b.Run(fmt.Sprintf("%dMiB", sizeMB), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+			for b.Loop() {
+				got, err := readRequestBody(bytes.NewReader(payload), int64(size), 256<<20)
+				if err != nil || len(got) != size {
+					b.Fatalf("len=%d err=%v", len(got), err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTranscriptBlockPlan(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		items    int
+		itemSize int
+	}{
+		{"1MiB", 20, 50 << 10},
+		{"16MiB", 64, 256 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			items := make([]map[string]any, tc.items)
+			chunk := strings.Repeat("abcdefghij0123456789+/=:", tc.itemSize/24+1)[:tc.itemSize]
+			for i := range items {
+				role := "user"
+				if i%2 == 1 {
+					role = "assistant"
+				}
+				items[i] = map[string]any{"role": role, "content": chunk}
+			}
+			raw, err := json.Marshal(map[string]any{"model": "benchmark", "input": items})
+			if err != nil {
+				b.Fatal(err)
+			}
+			var parsed protocol.ParsedJSON
+			if err := protocol.ParseJSONInto(raw, &parsed); err != nil {
+				b.Fatal(err)
+			}
+			rawSeq, _ := parsed.Raw(protocol.FieldInput)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			b.ResetTimer()
+			for b.Loop() {
+				seq, ok := transcriptSequenceFromRaw("openai_responses", rawSeq)
+				if !ok {
+					b.Fatal("sequence failed")
+				}
+				plan := transcriptBlockPlanFromSequence("cred-bench", "openai_responses", nil, false, seq)
+				if plan.exact == "" {
+					b.Fatal("empty plan")
 				}
 			}
 		})

@@ -59,8 +59,8 @@ func extractParametersParsed(path string, parsed *ParsedJSON) Parameters {
 			}
 		}
 	}
-	switch path {
-	case "/v1/chat/completions":
+	switch Name(path) {
+	case "openai_chat":
 		if raw, ok := parsed.Raw(FieldReasoningEffort); ok {
 			p.ReasoningEffort, _ = DecodeJSONString(raw)
 		}
@@ -81,7 +81,7 @@ func extractParametersParsed(path string, parsed *ParsedJSON) Parameters {
 				p.ResponseFormat = format.Type
 			}
 		}
-	case "/v1/responses":
+	case "openai_responses":
 		if raw, ok := parsed.Raw(FieldReasoning); ok {
 			var reasoning struct {
 				Effort string `json:"effort"`
@@ -118,7 +118,7 @@ func extractParametersParsed(path string, parsed *ParsedJSON) Parameters {
 				p.ResponseFormat = text.Format.Type
 			}
 		}
-	case "/v1/messages":
+	case "anthropic":
 		if raw, ok := parsed.Raw(FieldMaxTokens); ok {
 			p.MaxTokens = optionalNumber[int64](raw)
 		}
@@ -142,7 +142,7 @@ func extractParametersParsed(path string, parsed *ParsedJSON) Parameters {
 				p.ReasoningEffort = output.Effort
 			}
 		}
-	case "/v1/images/generations", "/v1/images/edits":
+	case "openai_images_generations", "openai_images_edits":
 		if raw, ok := parsed.Raw(FieldSize); ok {
 			p.ImageSize, _ = DecodeJSONString(raw)
 		}
@@ -154,6 +154,57 @@ func extractParametersParsed(path string, parsed *ParsedJSON) Parameters {
 		}
 		if raw, ok := parsed.Raw(FieldOutputFormat); ok {
 			p.ImageOutputFormat, _ = DecodeJSONString(raw)
+		}
+	case "gemini":
+		if raw, ok := parsed.Raw(FieldGenerationConfig); ok {
+			var cfg struct {
+				Temperature        json.RawMessage `json:"temperature"`
+				TopP               json.RawMessage `json:"topP"`
+				TopPSnake          json.RawMessage `json:"top_p"`
+				MaxOutputTokens    json.RawMessage `json:"maxOutputTokens"`
+				MaxOutputTokensSnk json.RawMessage `json:"max_output_tokens"`
+				ThinkingConfig     json.RawMessage `json:"thinkingConfig"`
+				ThinkingConfigSnk  json.RawMessage `json:"thinking_config"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				if len(cfg.Temperature) > 0 {
+					p.Temperature = optionalNumber[float64](cfg.Temperature)
+				}
+				if len(cfg.TopP) > 0 {
+					p.TopP = optionalNumber[float64](cfg.TopP)
+				} else if len(cfg.TopPSnake) > 0 {
+					p.TopP = optionalNumber[float64](cfg.TopPSnake)
+				}
+				if len(cfg.MaxOutputTokens) > 0 {
+					p.MaxOutputTokens = optionalNumber[int64](cfg.MaxOutputTokens)
+				} else if len(cfg.MaxOutputTokensSnk) > 0 {
+					p.MaxOutputTokens = optionalNumber[int64](cfg.MaxOutputTokensSnk)
+				}
+				tcRaw := cfg.ThinkingConfig
+				if len(tcRaw) == 0 {
+					tcRaw = cfg.ThinkingConfigSnk
+				}
+				if len(tcRaw) > 0 {
+					var tc struct {
+						ThinkingBudget    json.RawMessage `json:"thinkingBudget"`
+						ThinkingBudgetSnk json.RawMessage `json:"thinking_budget"`
+						ThinkingLevel     string          `json:"thinkingLevel"`
+						ThinkingLevelSnk  string          `json:"thinking_level"`
+					}
+					if json.Unmarshal(tcRaw, &tc) == nil {
+						if len(tc.ThinkingBudget) > 0 {
+							p.ThinkingBudget = optionalNumber[int64](tc.ThinkingBudget)
+						} else if len(tc.ThinkingBudgetSnk) > 0 {
+							p.ThinkingBudget = optionalNumber[int64](tc.ThinkingBudgetSnk)
+						}
+						if level := strings.TrimSpace(tc.ThinkingLevel); level != "" {
+							p.ReasoningEffort = level
+						} else if level := strings.TrimSpace(tc.ThinkingLevelSnk); level != "" {
+							p.ReasoningEffort = level
+						}
+					}
+				}
+			}
 		}
 	}
 	return p

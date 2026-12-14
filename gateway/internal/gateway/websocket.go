@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -59,7 +60,7 @@ func isWebSocketUpgradeRequest(r *http.Request) bool {
 }
 
 func wsMonitoredProtocol(path string) string {
-	if path == "/v1/responses" {
+	if protocol.Name(path) == "openai_responses" {
 		return "openai_responses"
 	}
 	return ""
@@ -214,11 +215,19 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 
 	p, err := s.Store.Policy(r.Context())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
 		http.Error(w, "policy unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	r, state, err := s.prepareForward(r, p.TrustedKeyIdle())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
 		http.Error(w, "credential state unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -287,6 +296,18 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, protocol
 			s.writeWSHandshakeError(w, resp)
 			return
 		}
+		if shutdownCtx.Err() != nil {
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
+		if isTimeoutErr(err) || errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+			http.Error(w, "upstream timed out", http.StatusGatewayTimeout)
+			return
+		}
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
@@ -349,6 +370,19 @@ func wsStatusAllowsBody(status int) bool {
 }
 
 func (s *Server) writeWSHandshakeError(w http.ResponseWriter, resp *http.Response) {
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if (enc == "gzip" || enc == "x-gzip") && resp.Body != nil && wsStatusAllowsBody(resp.StatusCode) {
+		gz, err := gzip.NewReader(io.LimitReader(resp.Body, maxWSHandshakeErrorBytes))
+		if err == nil {
+			defer func() { _ = gz.Close() }()
+			copyHeadersFiltered(w.Header(), resp.Header, false, "Content-Length", "Content-Encoding")
+			w.WriteHeader(resp.StatusCode)
+			buf := s.buffers.Get()
+			defer s.buffers.Put(buf)
+			_, _ = io.CopyBuffer(w, io.LimitReader(gz, maxWSHandshakeErrorBytes), buf)
+			return
+		}
+	}
 	copyHeadersFiltered(w.Header(), resp.Header, false, "Content-Length")
 	w.WriteHeader(resp.StatusCode)
 	if resp.Body == nil || !wsStatusAllowsBody(resp.StatusCode) {

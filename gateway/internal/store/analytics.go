@@ -46,7 +46,7 @@ func writeCount(ctx context.Context, tx pgx.Tx, c gateway.Count) error {
 
 const endpointGroupSQL = `CASE WHEN protocol IN ('openai_images_generations','openai_images_edits') THEN 'openai_images' ELSE protocol END`
 const analyticsWhere = ` bucket >= $1 AND bucket < $2
- AND protocol IN ('openai_chat','openai_responses','anthropic','openai_images_generations','openai_images_edits','openai_images')
+ AND protocol IN ('openai_chat','openai_responses','anthropic','openai_images_generations','openai_images_edits','openai_images','gemini')
  AND ($3='' OR ` + endpointGroupSQL + `=$3) AND ($4='' OR model=$4) `
 const analyticsBucket = `CASE
  WHEN $5::bigint=86400 THEN date_trunc('day',bucket,$6::text)
@@ -136,7 +136,7 @@ func (s *PG) Analytics(ctx context.Context, f gateway.AnalyticsFilter) (gateway.
 	if err != nil {
 		return out, err
 	}
-	rows, err = s.pool.Query(ctx, `SELECT DISTINCT model FROM gateway_counts_minute WHERE bucket >= $1 AND bucket < $2 AND ($3='' OR `+endpointGroupSQL+`=$3) AND model<>'' AND protocol IN ('openai_chat','openai_responses','anthropic','openai_images_generations','openai_images_edits','openai_images') ORDER BY model`, f.Since, f.Until, f.Endpoint)
+	rows, err = s.pool.Query(ctx, `SELECT DISTINCT model FROM gateway_counts_minute WHERE bucket >= $1 AND bucket < $2 AND ($3='' OR `+endpointGroupSQL+`=$3) AND model<>'' AND protocol IN ('openai_chat','openai_responses','anthropic','openai_images_generations','openai_images_edits','openai_images','gemini') ORDER BY model`, f.Since, f.Until, f.Endpoint)
 	if err != nil {
 		return out, err
 	}

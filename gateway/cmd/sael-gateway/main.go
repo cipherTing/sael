@@ -76,6 +76,7 @@ func run() error {
 	defer api.Close()
 	api.Timeout = cfg.Timeout
 	api.MaxBodyBytes = cfg.MaxRequestBodySize
+	api.MaxInFlightBodyBytes = cfg.MaxInFlightBodyBytes
 	api.AsyncReviewConcurrency = cfg.AsyncReviewConcurrency
 	api.TrustedProxies = cfg.TrustedProxies
 	api.IngressAddress, api.PublicIngressURL = cfg.Listen, cfg.PublicIngressURL

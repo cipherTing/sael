@@ -156,24 +156,45 @@ func ExtractModelParsed(parsed *ParsedJSON) (string, error) {
 	return DecodeJSONString(raw)
 }
 
+// ExtractModelForPathParsed resolves the routing model for a specific request path
+// using a pre-scanned JSON payload. For Gemini endpoints, the model resides in the URL path.
+func ExtractModelForPathParsed(path string, parsed *ParsedJSON) (string, error) {
+	if Name(path) == "gemini" {
+		if parsed == nil || (!parsed.isObject && !parsed.isNull) {
+			return "", errInvalidJSONType
+		}
+		return geminiModel(path), nil
+	}
+	return ExtractModelParsed(parsed)
+}
+
 // ExtractModel reads the routing field without extracting prompts or request metadata.
 func ExtractModel(path, contentType string, body []byte) (string, error) {
-	if (path == "/v1/images/edits" || path == "/v1/images/variations") && strings.HasPrefix(strings.ToLower(contentType), "multipart/") {
-		_, params, err := mime.ParseMediaType(contentType)
+	proto := Name(path)
+	if (proto == "openai_images_edits" || proto == "openai_images_variations") && strings.HasPrefix(strings.ToLower(contentType), "multipart/") {
+		mediaType, params, err := mime.ParseMediaType(contentType)
 		if err != nil {
 			return "", err
+		}
+		if mediaType != "multipart/form-data" || params["boundary"] == "" {
+			return "", errors.New("invalid multipart form data")
 		}
 		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 		var model string
 		seenModel := false
+		seenParts := 0
 		for {
 			part, err := reader.NextPart()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
+					if seenParts == 0 && len(bytes.TrimSpace(body)) > 0 && !bytes.Contains(body, []byte("--"+params["boundary"])) {
+						return "", errors.New("invalid multipart form data")
+					}
 					return model, nil
 				}
 				return "", err
 			}
+			seenParts++
 			if part.FormName() == "model" && part.FileName() == "" {
 				if seenModel {
 					_ = part.Close()
@@ -195,5 +216,5 @@ func ExtractModel(path, contentType string, body []byte) (string, error) {
 	if err := ParseJSONInto(body, &parsed); err != nil {
 		return "", err
 	}
-	return ExtractModelParsed(&parsed)
+	return ExtractModelForPathParsed(path, &parsed)
 }

@@ -58,15 +58,15 @@ func wsURLForHTTP(base, path string) string {
 }
 
 func TestWSUpgradeRoutingScopeStrictToV1Responses(t *testing.T) {
-	if got := wsMonitoredProtocol("/v1/responses"); got != "openai_responses" {
-		t.Fatalf("wsMonitoredProtocol(/v1/responses)=%q, want openai_responses", got)
+	for _, path := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+		if got := wsMonitoredProtocol(path); got != "openai_responses" {
+			t.Fatalf("wsMonitoredProtocol(%q)=%q, want openai_responses", path, got)
+		}
 	}
 	for _, path := range []string{
 		"",
 		"/",
-		"/responses",
 		"/v1/responses/",
-		"/backend-api/codex/responses",
 		"/v1/realtime",
 		"/v1/live/session",
 		"/v1/chat/completions",
@@ -153,11 +153,11 @@ func TestWSUpgradeRoutingScopeStrictToV1Responses(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Non-/v1/responses WS upgrade paths must transparently passthrough via s.forward without classifier calls.
+	// Non-Responses WS upgrade paths must transparently passthrough via s.forward without classifier calls.
 	gw := httptest.NewServer(s)
 	defer gw.Close()
 
-	for _, path := range []string{"/responses", "/backend-api/codex/responses", "/v1/realtime"} {
+	for _, path := range []string{"/v1/realtime", "/v1/live/session"} {
 		t.Run("passthrough"+path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -179,7 +179,32 @@ func TestWSUpgradeRoutingScopeStrictToV1Responses(t *testing.T) {
 		})
 	}
 	if c.calls != 1 {
-		t.Fatalf("non-/v1/responses WS passthrough triggered classifier: calls=%d, want 1", c.calls)
+		t.Fatalf("non-Responses WS passthrough triggered classifier: calls=%d, want 1", c.calls)
+	}
+
+	// Unversioned /responses and /backend-api/codex/responses WS aliases must enter moderation.
+	for _, path := range []string{"/responses", "/backend-api/codex/responses"} {
+		t.Run("moderated"+path, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn := mustWSDial(ctx, t, wsURLForHTTP(gw.URL, path), &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer trusted-secret"}},
+			})
+			defer conn.CloseNow()
+			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5","input":"blocked prompt"}`)); err != nil {
+				t.Fatalf("write %s: %v", path, err)
+			}
+			typ, got, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			if typ != websocket.MessageText || !strings.Contains(string(got), "prompt_guard_blocked") {
+				t.Fatalf("expected prompt_guard_blocked on %s, got typ=%v body=%q", path, typ, got)
+			}
+		})
+	}
+	if c.calls != 3 {
+		t.Fatalf("expected unversioned WS aliases to call classifier: calls=%d, want 3", c.calls)
 	}
 }
 

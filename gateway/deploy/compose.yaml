@@ -66,6 +66,7 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
       INGRESS_PUBLIC_URL: ${INGRESS_PUBLIC_URL:-http://localhost:${INGRESS_PORT:-8081}}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      GOMEMLIMIT: ${GOMEMLIMIT:-1536MiB}
     volumes:
       - spool_data:/var/lib/sael
 

@@ -8,6 +8,7 @@ import {
   averageReview,
   averageReviewSeries,
   duration,
+  endpoints,
 } from "./analytics";
 import type { Analytics } from "./analytics";
 
@@ -253,4 +254,13 @@ it("excludes reused decisions from the Jev failure rate denominator", () => {
   ]);
   expect(result.failureRate).toBe(100);
   expect(result.hits).toBe(99);
+});
+
+it("exposes Gemini endpoint metadata for analytics and console filters", () => {
+  const gemini = endpoints.find((ep) => ep.id === "gemini");
+  expect(gemini).toMatchObject({
+    id: "gemini",
+    path: "/v1beta/models",
+    icon: "/brands/gemini.svg",
+  });
 });

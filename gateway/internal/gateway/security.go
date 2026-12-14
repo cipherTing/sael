@@ -84,14 +84,14 @@ func (s *Server) prepareForward(r *http.Request, idle time.Duration) (*http.Requ
 
 // observeCredential only learns from successful monitored business endpoints.
 // It never consumes or changes the response, including long-lived SSE streams.
-func (s *Server) observeCredential(resp *http.Response) error {
+func (s *Server) observeCredential(resp *http.Response) {
 	state, ok := resp.Request.Context().Value(forwardStateKey{}).(*forwardState)
 	if !ok || state == nil || state.key == "" || resp.Request.Method != "POST" || !protocol.Monitored(protocol.Name(resp.Request.URL.Path)) {
-		return nil
+		return
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		s.revokeCredential(resp.Request.Context(), state)
-		return nil
+		return
 	}
 	if !state.trusted && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -99,7 +99,6 @@ func (s *Server) observeCredential(resp *http.Response) error {
 			s.learnCredential(resp.Request.Context(), state, credentialValue(resp.Request))
 		}
 	}
-	return nil
 }
 
 func (s *Server) learnCredential(ctx context.Context, state *forwardState, rawKey string) {
@@ -132,16 +131,36 @@ func (s *Server) revokeCredential(ctx context.Context, state *forwardState) {
 }
 
 func credentialValue(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	bearer := ""
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 		bearer = parts[1]
 	}
-	if bearer == "" {
-		bearer = strings.TrimSpace(r.Header.Get("X-Api-Key"))
+	apiKey := strings.TrimSpace(r.Header.Get("X-Api-Key"))
+	googKey := strings.TrimSpace(r.Header.Get("X-Goog-Api-Key"))
+	if protocol.Name(r.URL.Path) == "gemini" {
+		// Align with sub2api extractAPIKeyForGoogle: x-goog-api-key > Bearer > x-api-key > query key.
+		if googKey != "" {
+			return googKey
+		}
+		if bearer != "" {
+			return bearer
+		}
+		if apiKey != "" {
+			return apiKey
+		}
+		return strings.TrimSpace(r.URL.Query().Get("key"))
 	}
-
-	return bearer
+	if bearer != "" {
+		return bearer
+	}
+	if apiKey != "" {
+		return apiKey
+	}
+	return googKey
 }
 
 // CredentialCapture persists verified credentials without exposing plaintext to events.

@@ -102,6 +102,15 @@ export const endpoints = [
     icon: "/brands/openai.svg",
     color: "#4f9d75",
   },
+  {
+    id: "gemini",
+    name: "Gemini",
+    short: "Gemini",
+    provider: "Google",
+    path: "/v1beta/models",
+    icon: "/brands/gemini.svg",
+    color: "#4285f4",
+  },
 ];
 export const errorNames: Record<string, string> = {
   classifier_timeout: "调用超时",

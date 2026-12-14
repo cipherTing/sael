@@ -83,8 +83,8 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		var input UpstreamConfig
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&input) != nil {
-			http.Error(w, "上游配置格式错误", http.StatusBadRequest)
+		if err := dec.Decode(&input); err != nil {
+			writeDecodeError(w, r, err, "上游配置格式错误")
 			return
 		}
 		input.BaseURL = strings.TrimSpace(input.BaseURL)
@@ -109,8 +109,8 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		var raw jevConfigInput
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&raw) != nil {
-			http.Error(w, "Jev 配置格式错误", http.StatusBadRequest)
+		if err := dec.Decode(&raw); err != nil {
+			writeDecodeError(w, r, err, "Jev 配置格式错误")
 			return
 		}
 		previous, err := s.Store.Jev(r.Context())
@@ -157,7 +157,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/admin/policy" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
 		update, decodeErr := s.policyInput(r)
 		if decodeErr != nil {
-			http.Error(w, decodeErr.Error(), http.StatusBadRequest)
+			writeDecodeError(w, r, decodeErr, decodeErr.Error())
 			return
 		}
 		current, err := s.Store.Policy(r.Context())
@@ -379,8 +379,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Password string `json:"password"`
 	}
-	if json.NewDecoder(r.Body).Decode(&input) != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeDecodeError(w, r, err, "invalid JSON")
 		return
 	}
 	got, want := sha256.Sum256([]byte(input.Password)), sha256.Sum256([]byte(s.AdminPassword))

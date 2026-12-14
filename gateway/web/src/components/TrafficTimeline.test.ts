@@ -28,7 +28,7 @@ it("stacks endpoint input counts instead of overlaying four indistinguishable li
     stack?: string;
     data: number[];
   }[];
-  expect(series.map((s) => s.type)).toEqual(["bar", "bar", "bar", "bar"]);
+  expect(series.map((s) => s.type)).toEqual(["bar", "bar", "bar", "bar", "bar"]);
   expect(new Set(series.map((s) => s.stack))).toEqual(new Set(["inputs"]));
   expect(series[0].data).toEqual([40]);
 });
@@ -97,6 +97,7 @@ it("keeps request counts and full rotated dates on their own complete chart", ()
     "Responses",
     "Messages",
     "Images",
+    "Gemini",
   ]);
 });
 

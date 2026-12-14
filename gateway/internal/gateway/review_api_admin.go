@@ -35,7 +35,16 @@ func (s *Server) adminReviewAPI(w http.ResponseWriter, r *http.Request) bool {
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&input) != nil || strings.TrimSpace(input.Name) == "" || utf8.RuneCountInString(input.Name) > 80 || utf8.RuneCountInString(input.Note) > 240 {
+		if err := dec.Decode(&input); err != nil {
+			var large *http.MaxBytesError
+			if errors.As(err, &large) {
+				writeReviewAPIError(w, 413, "request_too_large", "请求体超过限制")
+				break
+			}
+			writeReviewAPIError(w, 400, "invalid_key", "名称须为 1–80 字，备注最多 240 字")
+			break
+		}
+		if strings.TrimSpace(input.Name) == "" || utf8.RuneCountInString(input.Name) > 80 || utf8.RuneCountInString(input.Note) > 240 {
 			writeReviewAPIError(w, 400, "invalid_key", "名称须为 1–80 字，备注最多 240 字")
 			break
 		}

@@ -25,8 +25,8 @@ func (s *Server) testPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if dec.Decode(&input) != nil {
-		http.Error(w, "测试参数格式错误", http.StatusBadRequest)
+	if err := dec.Decode(&input); err != nil {
+		writeDecodeError(w, r, err, "测试参数格式错误")
 		return
 	}
 	if input.Endpoint == "" {
@@ -133,6 +133,14 @@ func (s *Server) testPolicy(w http.ResponseWriter, r *http.Request) {
 			s.markClassifier(err, errors.Is(ctx.Err(), context.DeadlineExceeded))
 		}
 		if err != nil {
+			if r.Context().Err() != nil {
+				abortCanceledRequest(w, r)
+				return
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || isTimeoutErr(err) {
+				http.Error(w, "Jev 测试超时", http.StatusGatewayTimeout)
+				return
+			}
 			http.Error(w, "Jev 测试失败，请检查连接和返回结果", http.StatusBadGateway)
 			return
 		}

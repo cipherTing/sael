@@ -81,3 +81,12 @@ func TestAnalyticsBucketsKeepClockBoundariesAndQueryRange(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyticsAndRiskSourceQueriesIncludeGemini(t *testing.T) {
+	if !strings.Contains(analyticsWhere, "'gemini'") {
+		t.Fatalf("analyticsWhere missing gemini allowlist: %s", analyticsWhere)
+	}
+	if !strings.Contains(riskSourcesQuery, "'gemini'") {
+		t.Fatalf("riskSourcesQuery missing gemini allowlist: %s", riskSourcesQuery)
+	}
+}

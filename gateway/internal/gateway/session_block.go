@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"hash"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -19,9 +20,10 @@ import (
 )
 
 const (
-	maxTranscriptLookupKeys = 256
-	maxWSTranscriptItems    = 256
-	maxWSTranscriptBytes    = 1 << 20
+	maxTranscriptLookupKeys      = 256
+	maxWSTranscriptItems         = 256
+	maxWSTranscriptBytes         = 1 << 20
+	maxAsyncTranscriptCloneBytes = 1 << 20
 )
 
 type wsTranscriptState struct {
@@ -60,6 +62,18 @@ type sessionBlockPlan struct {
 	transcript transcriptPlan
 	derive     func() transcriptPlan
 	keysAt     func([]int) []string
+	detach     func(maxCloneBytes int) func() transcriptPlan
+}
+
+func transcriptFieldsForProtocol(protocolName string) (seqField, instrField protocol.FieldID) {
+	switch protocolName {
+	case "openai_responses":
+		return protocol.FieldInput, protocol.FieldInstructions
+	case "gemini":
+		return protocol.FieldContents, protocol.FieldSystemInstruction
+	default:
+		return protocol.FieldMessages, protocol.FieldInstructions
+	}
 }
 
 func hashSessionKey(credential, session string) string {
@@ -106,11 +120,8 @@ func sessionPlanForParsedRequest(r *http.Request, credential, clientIP string, p
 	plan.explicit = hashSessionKey(credential, session)
 	plan.transcript.scope = sessionScopeKey(credential, clientIP, r.UserAgent())
 	if parsed != nil && parsed.IsObject() && parsed.ConflictMask(protocol.TranscriptMask) == "" && parsed.NestedConflict() == "" {
-		rawInstr, hasInstr := parsed.Raw(protocol.FieldInstructions)
-		seqField := protocol.FieldMessages
-		if protocolName == "openai_responses" {
-			seqField = protocol.FieldInput
-		}
+		seqField, instrField := transcriptFieldsForProtocol(protocolName)
+		rawInstr, hasInstr := parsed.Raw(instrField)
 		if rawSeq, hasSeq := parsed.Raw(seqField); hasSeq {
 			scope := plan.transcript.scope
 			plan.derive = sync.OnceValue(func() transcriptPlan {
@@ -132,9 +143,45 @@ func sessionPlanForParsedRequest(r *http.Request, credential, clientIP string, p
 				}
 				return transcriptKeysAtFromSequence(credential, protocolName, rawInstr, hasInstr, seq, lengths)
 			}
+			plan.detach = func(maxCloneBytes int) func() transcriptPlan {
+				if maxCloneBytes <= 0 || len(rawSeq)+len(rawInstr) > maxCloneBytes {
+					return nil
+				}
+				clonedSeq := slices.Clone(rawSeq)
+				var clonedInstr json.RawMessage
+				if hasInstr {
+					clonedInstr = slices.Clone(rawInstr)
+				}
+				return sync.OnceValue(func() transcriptPlan {
+					seq, ok := transcriptSequenceFromRaw(protocolName, clonedSeq)
+					if !ok || len(seq) == 0 {
+						return transcriptPlan{scope: scope}
+					}
+					transcript := transcriptBlockPlanFromSequence(credential, protocolName, clonedInstr, hasInstr, seq)
+					transcript.scope = scope
+					return transcript
+				})
+			}
 		}
 	}
 	return plan
+}
+
+// detachForAsync strips closures that pin large HTTP request bodies before
+// handing a sessionBlockPlan to an asynchronous non-blocking review goroutine.
+func (p sessionBlockPlan) detachForAsync(hasSessionSource bool) sessionBlockPlan {
+	out := p
+	out.keysAt = nil
+	detach := out.detach
+	out.detach = nil
+	if hasSessionSource || out.explicit != "" {
+		out.derive = nil
+		return out
+	}
+	if detach != nil {
+		out.derive = detach(maxAsyncTranscriptCloneBytes)
+	}
+	return out
 }
 
 func wsResponseBlockKey(credential, responseID string) string {
@@ -259,10 +306,7 @@ func decodeTranscriptInput(protocolName string, body []byte) (instructions json.
 	if parsed.ConflictMask(protocol.TranscriptMask) != "" || parsed.NestedConflict() != "" {
 		return nil, false, nil, false
 	}
-	seqField := protocol.FieldMessages
-	if protocolName == "openai_responses" {
-		seqField = protocol.FieldInput
-	}
+	seqField, instrField := transcriptFieldsForProtocol(protocolName)
 	rawSeq, hasSeq := parsed.Raw(seqField)
 	if !hasSeq {
 		return nil, false, nil, false
@@ -271,23 +315,35 @@ func decodeTranscriptInput(protocolName string, body []byte) (instructions json.
 	if !seqOK || len(seq) == 0 {
 		return nil, false, nil, false
 	}
-	instr, hasInstr := parsed.Raw(protocol.FieldInstructions)
+	instr, hasInstr := parsed.Raw(instrField)
 	return instr, hasInstr, seq, true
 }
 
-func transcriptSeed(credential, protocolName string, instructions json.RawMessage, hasInstructions bool) (string, bool) {
+var transcriptInstructionsPrefix = []byte("|instructions=")
+
+func isBlankJSONString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return false
+	}
+	text, err := protocol.DecodeJSONString(trimmed)
+	return err == nil && strings.TrimSpace(text) == ""
+}
+
+func writeTranscriptSeed(cw *canonicalHashWriter, h hash.Hash, credential, protocolName string, instructions json.RawMessage, hasInstructions bool) bool {
 	credential = strings.TrimSpace(credential)
 	if credential == "" {
-		return "", false
+		return false
 	}
-	seed := "sael-transcript:v1|credential=" + credential + "|protocol=" + protocolName
-	if hasInstructions && len(instructions) > 0 {
-		var text *string
-		if json.Unmarshal(instructions, &text) != nil || text == nil || strings.TrimSpace(*text) != "" {
-			seed += "|instructions=" + string(canonicalJSONBytes(instructions))
-		}
+	cw.writeString("sael-transcript:v1|credential=")
+	cw.writeString(credential)
+	cw.writeString("|protocol=")
+	cw.writeString(protocolName)
+	cw.flush()
+	if hasInstructions && len(instructions) > 0 && !isBlankJSONString(instructions) {
+		cw.writeCanonicalWithHashFallback(h, transcriptInstructionsPrefix, instructions)
 	}
-	return seed, true
+	return true
 }
 
 func transcriptBlockPlan(credential, protocolName string, body []byte) transcriptPlan {
@@ -304,28 +360,29 @@ func transcriptBlockPlan(credential, protocolName string, body []byte) transcrip
 var transcriptItemPrefix = []byte("|item=")
 
 func transcriptBlockPlanFromSequence(credential, protocolName string, instructions json.RawMessage, hasInstructions bool, sequence []json.RawMessage) transcriptPlan {
-	seed, ok := transcriptSeed(credential, protocolName, instructions, hasInstructions)
-	if !ok || len(sequence) == 0 {
+	if len(sequence) == 0 {
 		return transcriptPlan{}
 	}
 	h := sha256.New()
-	_, _ = h.Write([]byte(seed))
+	var cw canonicalHashWriter
+	cw.init(h)
+	if !writeTranscriptSeed(&cw, h, credential, protocolName, instructions, hasInstructions) {
+		return transcriptPlan{}
+	}
 	plan := transcriptPlan{keys: make([]string, 0, minInt(len(sequence), maxTranscriptLookupKeys))}
 	hasModelItem := false
 	last := ""
 	itemLen := 0
 	var sumBuf [sha256.Size]byte
 	for _, item := range sequence {
-		canonical := canonicalJSONBytes(item)
-		if len(bytes.TrimSpace(canonical)) == 0 {
+		if len(bytes.TrimSpace(item)) == 0 {
 			continue
 		}
 		if startsUserTurn(item) && hasModelItem && last != "" {
 			plan.preLatest = last
 			plan.preLatestLen = itemLen
 		}
-		_, _ = h.Write(transcriptItemPrefix)
-		_, _ = h.Write(canonical)
+		cw.writeCanonicalWithHashFallback(h, transcriptItemPrefix, item)
 		last = hex.EncodeToString(h.Sum(sumBuf[:0]))
 		itemLen++
 		if len(plan.keys) < maxTranscriptLookupKeys {
@@ -372,24 +429,22 @@ func transcriptKeysAtFromSequence(credential, protocolName string, instructions 
 	}
 	slices.Sort(targets)
 	targets = slices.Compact(targets)
-	seed, ok := transcriptSeed(credential, protocolName, instructions, hasInstructions)
-	if !ok {
+	h := sha256.New()
+	var cw canonicalHashWriter
+	cw.init(h)
+	if !writeTranscriptSeed(&cw, h, credential, protocolName, instructions, hasInstructions) {
 		return nil
 	}
 	maxLength := targets[len(targets)-1]
-	h := sha256.New()
-	_, _ = h.Write([]byte(seed))
 	keys := make([]string, 0, minInt(len(targets), len(sequence)))
 	targetIdx := 0
 	itemLen := 0
 	var sumBuf [sha256.Size]byte
 	for _, item := range sequence {
-		canonical := canonicalJSONBytes(item)
-		if len(bytes.TrimSpace(canonical)) == 0 {
+		if len(bytes.TrimSpace(item)) == 0 {
 			continue
 		}
-		_, _ = h.Write(transcriptItemPrefix)
-		_, _ = h.Write(canonical)
+		cw.writeCanonicalWithHashFallback(h, transcriptItemPrefix, item)
 		itemLen++
 		if itemLen == targets[targetIdx] {
 			keys = append(keys, hex.EncodeToString(h.Sum(sumBuf[:0])))
@@ -408,11 +463,7 @@ func transcriptSequenceFromRaw(protocolName string, rawField json.RawMessage) ([
 		return nil, false
 	}
 	if trimmed[0] == '[' {
-		var values []json.RawMessage
-		if json.Unmarshal(trimmed, &values) == nil {
-			return values, true
-		}
-		return nil, false
+		return protocol.SplitJSONArray(trimmed)
 	}
 	if protocolName == "openai_responses" && trimmed[0] == '"' {
 		if text, err := protocol.DecodeJSONString(trimmed); err == nil && strings.TrimSpace(text) != "" {
@@ -471,46 +522,122 @@ func bodySessionIDFromParsed(protocolName string, parsed *protocol.ParsedJSON) s
 	return ""
 }
 
-func rawFieldCI(m map[string]json.RawMessage, name string) (json.RawMessage, bool) {
-	if val, ok := m[name]; ok {
-		return val, true
-	}
-	for k, val := range m {
-		if strings.EqualFold(k, name) {
-			return val, true
+func matchObjectKeyCI(rawKey []byte, complexKey bool, target string) (matched, exact bool) {
+	if !complexKey {
+		inner := rawKey[1 : len(rawKey)-1]
+		if len(inner) != len(target) {
+			return false, false
 		}
+		exact = true
+		for i := 0; i < len(inner); i++ {
+			a, b := inner[i], target[i]
+			if a == b {
+				continue
+			}
+			exact = false
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				return false, false
+			}
+		}
+		return true, exact
 	}
-	return nil, false
-}
-
-func canonicalJSONBytes(raw json.RawMessage) []byte {
-	trimmed := bytes.TrimSpace(raw)
-	if isAlreadyCanonicalJSONString(trimmed) {
-		return trimmed
-	}
-	var value any
-	if json.Unmarshal(trimmed, &value) != nil {
-		return raw
-	}
-	normalized, err := json.Marshal(value)
+	decoded, err := protocol.DecodeJSONString(rawKey)
 	if err != nil {
-		return raw
+		return false, false
 	}
-	return normalized
+	if decoded == target {
+		return true, true
+	}
+	return strings.EqualFold(decoded, target), false
 }
 
-// isAlreadyCanonicalJSONString reports whether b is a JSON string literal whose
-// bytes are guaranteed to match json.Marshal(decoded) byte-for-byte.
-func isAlreadyCanonicalJSONString(b []byte) bool {
-	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+func jsonStringMatchesFold(raw []byte, targets ...string) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
 		return false
 	}
-	for _, c := range b[1 : len(b)-1] {
-		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+	inner := trimmed[1 : len(trimmed)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		asciiOnly := true
+		for _, c := range inner {
+			if c >= 0x80 {
+				asciiOnly = false
+				break
+			}
+		}
+		if asciiOnly {
+			s := bytes.TrimSpace(inner)
+			for _, t := range targets {
+				if len(s) != len(t) {
+					continue
+				}
+				match := true
+				for i := 0; i < len(s); i++ {
+					a, b := s[i], t[i]
+					if a >= 'A' && a <= 'Z' {
+						a += 'a' - 'A'
+					}
+					if b >= 'A' && b <= 'Z' {
+						b += 'a' - 'A'
+					}
+					if a != b {
+						match = false
+						break
+					}
+				}
+				if match {
+					return true
+				}
+			}
 			return false
 		}
 	}
-	return true
+	decoded, err := protocol.DecodeJSONString(trimmed)
+	if err != nil {
+		return false
+	}
+	val := strings.TrimSpace(decoded)
+	for _, t := range targets {
+		if strings.EqualFold(val, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func geminiPartsHasUserContent(partsRaw []byte) (hasUser, validArr bool) {
+	validArr = protocol.ForEachJSONArrayElement(partsRaw, func(part []byte) bool {
+		trimmed := bytes.TrimSpace(part)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			hasUser = true
+			return false
+		}
+		var hasFuncResp, hasOther bool
+		ok := protocol.ForEachJSONObjectField(trimmed, func(keyRaw []byte, complexKey bool, _ []byte) bool {
+			if m1, _ := matchObjectKeyCI(keyRaw, complexKey, "functionResponse"); m1 {
+				hasFuncResp = true
+				return true
+			}
+			if m2, _ := matchObjectKeyCI(keyRaw, complexKey, "function_response"); m2 {
+				hasFuncResp = true
+				return true
+			}
+			hasOther = true
+			return false
+		})
+		if !ok || !hasFuncResp || hasOther {
+			hasUser = true
+			return false
+		}
+		return true
+	})
+	return hasUser, validArr
 }
 
 func startsUserTurn(raw json.RawMessage) bool {
@@ -518,41 +645,58 @@ func startsUserTurn(raw json.RawMessage) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return false
 	}
-	var item map[string]json.RawMessage
-	if json.Unmarshal(trimmed, &item) != nil {
+	var (
+		roleRaw, typeRaw, contentRaw, partsRaw       []byte
+		roleExact, typeExact, contentExact, partExct bool
+	)
+	if !protocol.ForEachJSONObjectField(trimmed, func(keyRaw []byte, complexKey bool, valRaw []byte) bool {
+		if m, ex := matchObjectKeyCI(keyRaw, complexKey, "role"); m && (ex || !roleExact) {
+			roleRaw, roleExact = valRaw, ex || roleExact
+		} else if m, ex := matchObjectKeyCI(keyRaw, complexKey, "type"); m && (ex || !typeExact) {
+			typeRaw, typeExact = valRaw, ex || typeExact
+		} else if m, ex := matchObjectKeyCI(keyRaw, complexKey, "content"); m && (ex || !contentExact) {
+			contentRaw, contentExact = valRaw, ex || contentExact
+		} else if m, ex := matchObjectKeyCI(keyRaw, complexKey, "parts"); m && (ex || !partExct) {
+			partsRaw, partExct = valRaw, ex || partExct
+		}
+		return true
+	}) {
 		return false
 	}
-	var role, typ string
-	if rawRole, ok := rawFieldCI(item, "role"); ok {
-		_ = json.Unmarshal(rawRole, &role)
-	}
-	if rawType, ok := rawFieldCI(item, "type"); ok {
-		_ = json.Unmarshal(rawType, &typ)
-	}
-	if strings.EqualFold(strings.TrimSpace(role), "user") {
-		var content []json.RawMessage
-		if rawContent, ok := rawFieldCI(item, "content"); ok && json.Unmarshal(rawContent, &content) == nil {
-			for _, part := range content {
-				var block map[string]json.RawMessage
-				if json.Unmarshal(part, &block) != nil {
+	if jsonStringMatchesFold(roleRaw, "user") {
+		if len(contentRaw) > 0 && contentRaw[0] == '[' {
+			foundUser := false
+			validArr := protocol.ForEachJSONArrayElement(contentRaw, func(part []byte) bool {
+				p := bytes.TrimSpace(part)
+				if len(p) == 0 || p[0] != '{' {
+					foundUser = true
+					return false
+				}
+				if _, isToolOut := protocol.PeekTopLevelStringFold(p, "type", "tool_result", "function_call_output", "custom_tool_call_output", "computer_call_output"); isToolOut {
 					return true
 				}
-				var blockType string
-				if rawBlockType, ok := rawFieldCI(block, "type"); ok {
-					_ = json.Unmarshal(rawBlockType, &blockType)
-				}
-				switch strings.ToLower(strings.TrimSpace(blockType)) {
-				case "tool_result", "function_call_output", "custom_tool_call_output", "computer_call_output":
-					continue
-				default:
-					return true
-				}
+				foundUser = true
+				return false
+			})
+			if validArr {
+				return foundUser
 			}
-			return false
+		}
+		if len(partsRaw) > 0 && partsRaw[0] == '[' {
+			if hasUser, validArr := geminiPartsHasUserContent(partsRaw); validArr {
+				return hasUser
+			}
 		}
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(typ), "input_text")
+	// Gemini contents objects may omit "role" (defaulting to user turn) unless
+	// all parts are functionResponse / function_response entries.
+	if (len(roleRaw) == 0 || jsonStringMatchesFold(roleRaw, "")) && len(partsRaw) > 0 && partsRaw[0] == '[' {
+		if hasUser, validArr := geminiPartsHasUserContent(partsRaw); validArr {
+			return hasUser
+		}
+	}
+	return jsonStringMatchesFold(typeRaw, "input_text")
 }
 
 func isModelGenerated(raw json.RawMessage) bool {
@@ -560,27 +704,24 @@ func isModelGenerated(raw json.RawMessage) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return false
 	}
-	var item map[string]json.RawMessage
-	if json.Unmarshal(trimmed, &item) != nil {
+	var (
+		roleRaw, typeRaw     []byte
+		roleExact, typeExact bool
+	)
+	if !protocol.ForEachJSONObjectField(trimmed, func(keyRaw []byte, complexKey bool, valRaw []byte) bool {
+		if m, ex := matchObjectKeyCI(keyRaw, complexKey, "role"); m && (ex || !roleExact) {
+			roleRaw, roleExact = valRaw, ex || roleExact
+		} else if m, ex := matchObjectKeyCI(keyRaw, complexKey, "type"); m && (ex || !typeExact) {
+			typeRaw, typeExact = valRaw, ex || typeExact
+		}
+		return true
+	}) {
 		return false
 	}
-	var role, typ string
-	if rawRole, ok := rawFieldCI(item, "role"); ok {
-		_ = json.Unmarshal(rawRole, &role)
-	}
-	if rawType, ok := rawFieldCI(item, "type"); ok {
-		_ = json.Unmarshal(rawType, &typ)
-	}
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "assistant", "model":
+	if jsonStringMatchesFold(roleRaw, "assistant", "model") {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(typ)) {
-	case "output_text", "function_call", "tool_call", "custom_tool_call", "computer_call":
-		return true
-	default:
-		return false
-	}
+	return jsonStringMatchesFold(typeRaw, "output_text", "function_call", "tool_call", "custom_tool_call", "computer_call")
 }
 
 func sanitizeSessionID(raw string) string {
@@ -620,7 +761,9 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	if len(explicitKeys) > 0 {
 		key, err := s.Store.FindSessionBlock(ctx, explicitKeys, now)
 		if err != nil {
-			slog.Warn("explicit session freeze lookup failed", "error", err)
+			if ctx.Err() == nil {
+				slog.Warn("explicit session freeze lookup failed", "error", err)
+			}
 			return "", ""
 		}
 		if key != "" {
@@ -632,7 +775,9 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	}
 	active, err := s.Store.SessionBlockActive(ctx, plan.transcript.scope, now)
 	if err != nil {
-		slog.Warn("session freeze scope lookup failed", "error", err)
+		if ctx.Err() == nil {
+			slog.Warn("session freeze scope lookup failed", "error", err)
+		}
 		return "", ""
 	}
 	if !active {
@@ -642,7 +787,9 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	if lengthStore, ok := s.Store.(SessionBlockLengthStore); ok && plan.keysAt != nil {
 		lengths, err := lengthStore.SessionBlockLengths(ctx, plan.transcript.scope, now)
 		if err != nil {
-			slog.Warn("session freeze length lookup failed", "error", err)
+			if ctx.Err() == nil {
+				slog.Warn("session freeze length lookup failed", "error", err)
+			}
 			return "", ""
 		}
 		if len(lengths) > 0 {
@@ -665,7 +812,9 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	}
 	key, err = s.Store.FindSessionBlock(ctx, candidates, now)
 	if err != nil {
-		slog.Warn("session freeze batch lookup failed", "error", err)
+		if ctx.Err() == nil {
+			slog.Warn("session freeze batch lookup failed", "error", err)
+		}
 		return "", ""
 	}
 	if key != "" {

@@ -77,6 +77,10 @@ func (s *Server) reviewAPI(w http.ResponseWriter, r *http.Request) {
 	defer s.reviewAPIActive.Add(-1)
 	input, status, err := s.decodeReviewAPI(w, r)
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
 		writeReviewAPIError(w, status, "invalid_input", err.Error())
 		return
 	}
@@ -86,6 +90,10 @@ func (s *Server) reviewAPI(w http.ResponseWriter, r *http.Request) {
 	event.RequestID = event.ID
 	response, result, reviewed, status := s.evaluateReviewAPI(r.Context(), p, input, event)
 	stat.CacheHit = result.CacheHit
+	if result.Outcome == "client_canceled" && r.Context().Err() != nil {
+		abortCanceledRequest(w, r)
+		return
+	}
 	if status != 200 {
 		writeReviewAPIError(w, status, "review_unavailable", reviewAPIStatusMessage(status))
 		return

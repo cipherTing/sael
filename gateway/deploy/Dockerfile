@@ -5,7 +5,7 @@ RUN npm ci --include=optional && node --input-type=module -e "import 'rolldown'"
 COPY gateway/web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-build
 WORKDIR /src
 ARG TARGETOS
 ARG TARGETARCH

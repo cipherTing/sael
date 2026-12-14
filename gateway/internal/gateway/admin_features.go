@@ -24,6 +24,10 @@ func (s *Server) policyInput(r *http.Request) (PolicyUpdate, error) {
 	}
 	var patch map[string]json.RawMessage
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		var large *http.MaxBytesError
+		if errors.As(err, &large) {
+			return update, err
+		}
 		return update, errors.New("策略配置格式错误")
 	}
 	if len(patch) == 0 {
@@ -56,7 +60,24 @@ func (s *Server) adminFeatures(w http.ResponseWriter, r *http.Request) bool {
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&input) != nil || input.Note == nil || dec.Decode(new(any)) != io.EOF || strings.ContainsAny(*input.Note, "\r\n\u0085\u2028\u2029") {
+		decErr := dec.Decode(&input)
+		var extraErr error
+		if decErr == nil {
+			extraErr = dec.Decode(new(any))
+		}
+		if decErr != nil {
+			writeDecodeError(w, r, decErr, "备注须为最多 240 字的单行文本")
+			return true
+		}
+		if !errors.Is(extraErr, io.EOF) {
+			if extraErr != nil {
+				writeDecodeError(w, r, extraErr, "备注须为最多 240 字的单行文本")
+			} else {
+				http.Error(w, "备注须为最多 240 字的单行文本", http.StatusBadRequest)
+			}
+			return true
+		}
+		if input.Note == nil || strings.ContainsAny(*input.Note, "\r\n\u0085\u2028\u2029") {
 			http.Error(w, "备注须为最多 240 字的单行文本", http.StatusBadRequest)
 			return true
 		}
@@ -90,7 +111,11 @@ func (s *Server) adminFeatures(w http.ResponseWriter, r *http.Request) bool {
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&input) != nil || input.SampleRate == nil || *input.SampleRate < 0 || *input.SampleRate > 100 {
+		if err := dec.Decode(&input); err != nil {
+			writeDecodeError(w, r, err, "取样率必须是 0 到 100 的整数")
+			return true
+		}
+		if input.SampleRate == nil || *input.SampleRate < 0 || *input.SampleRate > 100 {
 			http.Error(w, "取样率必须是 0 到 100 的整数", http.StatusBadRequest)
 			return true
 		}
@@ -158,8 +183,8 @@ func (s *Server) adminFeatures(w http.ResponseWriter, r *http.Request) bool {
 			var cfg ReviewCacheConfig
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
-			if dec.Decode(&cfg) != nil {
-				http.Error(w, "缓存配置格式错误", http.StatusBadRequest)
+			if err := dec.Decode(&cfg); err != nil {
+				writeDecodeError(w, r, err, "缓存配置格式错误")
 				return true
 			}
 			if err := cfg.Validate(); err != nil {

@@ -1,13 +1,11 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -201,7 +199,10 @@ type Server struct {
 	ReviewCache            ReviewCache
 	Security               SecurityStore
 	MaxBodyBytes           int64
+	MaxInFlightBodyBytes   int64
+	BodyReadTimeout        time.Duration
 	WSReadLimit            int64
+	inFlightBodyBytes      atomic.Int64
 	reviewAPIActive        atomic.Int64
 	reviewMu               sync.Mutex
 	reviewWG               sync.WaitGroup
@@ -239,8 +240,12 @@ type Server struct {
 // New wires the saved configuration and classifier into an HTTP server.
 func New(store Store, classifier Classifier, adminPassword string) *Server {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 1024
-	transport.MaxIdleConnsPerHost = 1024
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 256
+	transport.IdleConnTimeout = 60 * time.Second
+	transport.WriteBufferSize = 32 << 10
+	transport.ReadBufferSize = 32 << 10
+	transport.DisableCompression = true
 	ctx, cancel := context.WithCancel(context.Background())
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	security, _ := store.(SecurityStore)
@@ -250,6 +255,8 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 		Store:                  store,
 		Security:               security,
 		MaxBodyBytes:           256 << 20,
+		MaxInFlightBodyBytes:   defaultMaxInFlightBodyBytes,
+		BodyReadTimeout:        defaultBodyReadTimeout,
 		WSReadLimit:            defaultWSReadLimit,
 		AsyncReviewConcurrency: 256,
 		reviewContext:          ctx,
@@ -336,17 +343,53 @@ func (s *Server) AdminHandler() http.Handler {
 	})
 }
 
+func (s *Server) isClosed() bool {
+	s.reviewMu.Lock()
+	closed := s.closed
+	s.reviewMu.Unlock()
+	return closed
+}
+
+func (s *Server) observeResponse(resp *http.Response) error {
+	s.observeCredential(resp)
+	if resp == nil || resp.Request == nil {
+		return nil
+	}
+	if reqID := requestIDFromContext(resp.Request.Context()); reqID != "" {
+		resp.Header.Set("X-Sael-Request-Id", reqID)
+		if resp.Header.Get("X-Request-Id") == "" {
+			resp.Header.Set("X-Request-Id", reqID)
+		}
+	}
+	return nil
+}
+
 func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 	p, err := s.Store.Policy(r.Context())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
+		if reqID := requestIDFromContext(r.Context()); reqID != "" {
+			w.Header().Set("X-Request-Id", reqID)
+		}
 		http.Error(w, "policy unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	r, state, err := s.prepareForward(r, p.TrustedKeyIdle())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
+		if reqID := requestIDFromContext(r.Context()); reqID != "" {
+			w.Header().Set("X-Request-Id", reqID)
+		}
 		http.Error(w, "credential state unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	r = withBodyReadTracker(r)
 	config := state.config
 	cached := s.proxy.Load()
 	if cached != nil && cached.baseURL == config.BaseURL {
@@ -355,6 +398,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := config.target()
 	if err != nil {
+		if reqID := requestIDFromContext(r.Context()); reqID != "" {
+			w.Header().Set("X-Request-Id", reqID)
+		}
 		http.Error(w, "upstream is not configured", http.StatusServiceUnavailable)
 		return
 	}
@@ -364,11 +410,51 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 			pr.SetXForwarded()
 			s.applyForwardedHeaders(pr.Out.Header, pr.In)
 		},
-		Transport: s.transport, BufferPool: &s.buffers, FlushInterval: -1, ModifyResponse: s.observeCredential,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		Transport:      s.transport,
+		BufferPool:     &s.buffers,
+		FlushInterval:  -1,
+		ModifyResponse: s.observeResponse,
+		ErrorLog:       slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			tracker := bodyReadTrackerFromContext(req.Context())
+			trackerErr := tracker.Err()
 			var large *http.MaxBytesError
-			if errors.As(err, &large) {
-				writeBodyError(w, err)
+			if errors.As(err, &large) || errors.As(trackerErr, &large) {
+				if reqID := requestIDFromContext(req.Context()); reqID != "" {
+					w.Header().Set("X-Request-Id", reqID)
+				}
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if s.isClosed() && req.Context().Err() == nil {
+				if reqID := requestIDFromContext(req.Context()); reqID != "" {
+					w.Header().Set("X-Request-Id", reqID)
+				}
+				http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			if trackerErr != nil && isTimeoutErr(trackerErr) {
+				if reqID := requestIDFromContext(req.Context()); reqID != "" {
+					w.Header().Set("X-Request-Id", reqID)
+				}
+				w.Header().Set("Connection", "close")
+				http.Error(w, "request body read timed out", http.StatusRequestTimeout)
+				return
+			}
+			if req.Context().Err() != nil {
+				abortCanceledRequest(w, req)
+				return
+			}
+			if reqID := requestIDFromContext(req.Context()); reqID != "" {
+				w.Header().Set("X-Request-Id", reqID)
+			}
+			if trackerErr != nil {
+				w.Header().Set("Connection", "close")
+				http.Error(w, "incomplete or unreadable request body", http.StatusBadRequest)
+				return
+			}
+			if isTimeoutErr(err) {
+				http.Error(w, "upstream timed out", http.StatusGatewayTimeout)
 				return
 			}
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -380,7 +466,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	requestID := newID()
-	w.Header().Set("X-Request-Id", requestID)
+	r = r.WithContext(withRequestID(r.Context(), requestID))
+	setLocalID := func() {
+		w.Header().Set("X-Request-Id", requestID)
+	}
 	count := Count{ID: requestID, Time: time.Now().UTC(), Protocol: protocol.Name(r.URL.Path), Outcome: "request_error"}
 	bypass := func(outcome string) {
 		count.Outcome = outcome
@@ -390,9 +479,14 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.Store.Policy(r.Context())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
 		count.Outcome = "gateway_error"
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
+		setLocalID()
 		http.Error(w, "policy unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -407,9 +501,14 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	var state *forwardState
 	r, state, err = s.prepareForward(r, p.TrustedKeyIdle())
 	if err != nil {
+		if r.Context().Err() != nil {
+			abortCanceledRequest(w, r)
+			return
+		}
 		count.Outcome = "gateway_error"
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
+		setLocalID()
 		http.Error(w, "credential state unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -417,102 +516,180 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		bypass("untrusted_key")
 		return
 	}
-	body, err := readRequestBody(r.Body, r.ContentLength, s.MaxBodyBytes)
+	bodyReader, shouldForward := s.prepareModeratedRequest(w, r, requestID, p, state, count)
+	if !shouldForward {
+		return
+	}
+	defer func() { _ = bodyReader.Close() }()
+	s.forward(w, r)
+}
+
+// prepareModeratedRequest reads, decodes, parses, and evaluates a monitored
+// HTTP POST body in its own stack frame so local body/parse references are
+// popped off the stack before s.forward streams the long-lived response.
+func (s *Server) prepareModeratedRequest(w http.ResponseWriter, r *http.Request, requestID string, p policy.Policy, state *forwardState, count Count) (*releaseOnEOFReader, bool) {
+	setLocalID := func() {
+		w.Header().Set("X-Request-Id", requestID)
+	}
+	encoding, err := parseContentEncoding(r.Header.Values("Content-Encoding"))
 	if err != nil {
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
-		writeBodyError(w, err)
-		return
+		setLocalID()
+		w.Header().Set("Accept-Encoding", supportedAcceptEncoding)
+		http.Error(w, "unsupported content encoding", http.StatusUnsupportedMediaType)
+		return nil, false
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
+	reservation := s.newBodyBudgetReservation()
+	deadlineBody := newSlidingDeadlineReader(w, r.Body, s.BodyReadTimeout)
+	body, err := readDecodedRequestBody(deadlineBody, encoding, r.ContentLength, s.MaxBodyBytes, reservation)
+	if err != nil {
+		deadlineBody.Expire()
+		reservation.Release()
+		if errors.Is(err, errBodyBudgetExceeded) {
+			count.Outcome = "gateway_error"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			setLocalID()
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "gateway memory budget exceeded", http.StatusServiceUnavailable)
+			return nil, false
+		}
+		s.observeIngress(r.Context(), count)
+		s.recordCount(count)
+		var large *http.MaxBytesError
+		switch {
+		case errors.As(err, &large):
+			setLocalID()
+			w.Header().Set("Connection", "close")
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		case isTimeoutErr(err):
+			setLocalID()
+			w.Header().Set("Connection", "close")
+			http.Error(w, "request body read timed out", http.StatusRequestTimeout)
+		case r.Context().Err() != nil:
+			abortCanceledRequest(w, r)
+		case errors.Is(err, errInvalidCompressedBody):
+			setLocalID()
+			w.Header().Set("Connection", "close")
+			http.Error(w, "invalid compressed request body", http.StatusBadRequest)
+		default:
+			setLocalID()
+			writeClientBodyError(w, r, err)
+		}
+		return nil, false
+	}
+	deadlineBody.Clear()
+	if encoding != "" {
+		r.Header.Del("Content-Encoding")
+		r.Header.Del("Content-Length")
+	}
+	bodyReader := newReleaseOnEOFReader(body, reservation.Release)
+	r.Body = bodyReader
 	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
 	contentType := r.Header.Get("Content-Type")
 	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
-		(r.URL.Path == "/v1/images/edits" || r.URL.Path == "/v1/images/variations")
+		(count.Protocol == "openai_images_edits" || count.Protocol == "openai_images_variations")
 	credential := ""
 	if state != nil {
 		credential = state.key
 	}
-	var (
-		parsed    protocol.ParsedJSON
-		model     string
-		meta      protocol.Request
-		blockPlan sessionBlockPlan
-	)
 	if isMultipartImages {
-		model, err = protocol.ExtractModel(r.URL.Path, contentType, body)
+		model, err := protocol.ExtractModel(r.URL.Path, contentType, body)
 		if err != nil {
-			count.Outcome = "invalid_json"
+			_ = bodyReader.Close()
+			count.Outcome = "invalid_multipart"
 			s.observeIngress(r.Context(), count)
 			s.recordCount(count)
-			http.Error(w, "invalid JSON request", http.StatusBadRequest)
-			return
+			setLocalID()
+			http.Error(w, "invalid multipart request", http.StatusBadRequest)
+			return nil, false
 		}
 		count.Model = model
 		applies := func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model) }
 		if !slices.ContainsFunc(p.Scenes, applies) {
-			bypass("no_scene")
-			return
-		}
-		meta, err = protocol.ExtractWithContentType(r.URL.Path, contentType, body)
-		if err != nil {
-			count.Outcome = "invalid_json"
+			count.Outcome = "no_scene"
 			s.observeIngress(r.Context(), count)
 			s.recordCount(count)
-			http.Error(w, "invalid JSON request", http.StatusBadRequest)
-			return
+			return bodyReader, true
 		}
-		blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), nil, meta.Protocol)
+		meta, err := protocol.ExtractWithContentType(r.URL.Path, contentType, body)
+		if err != nil {
+			_ = bodyReader.Close()
+			count.Outcome = "invalid_multipart"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			setLocalID()
+			http.Error(w, "invalid multipart request", http.StatusBadRequest)
+			return nil, false
+		}
+		blockPlan := sessionPlanForParsedRequest(r, credential, s.clientIP(r), nil, meta.Protocol)
 		res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
 		if res.canceled {
-			return
+			_ = bodyReader.Close()
+			abortCanceledRequest(w, r)
+			return nil, false
 		}
 		if res.blocked {
+			_ = bodyReader.Close()
 			writeBlock(w, meta.Protocol, requestID, res.blockMessage)
-			return
+			return nil, false
 		}
-		s.forward(w, r)
-		return
+		return bodyReader, true
 	}
+	var parsed protocol.ParsedJSON
 	if err := protocol.ParseJSONInto(body, &parsed); err != nil {
+		_ = bodyReader.Close()
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
+		setLocalID()
 		http.Error(w, "invalid JSON request", http.StatusBadRequest)
-		return
+		return nil, false
 	}
-	model, err = protocol.ExtractModelParsed(&parsed)
+	model, err := protocol.ExtractModelForPathParsed(r.URL.Path, &parsed)
 	if err != nil {
+		_ = bodyReader.Close()
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
+		setLocalID()
 		http.Error(w, "invalid JSON request", http.StatusBadRequest)
-		return
+		return nil, false
 	}
 	count.Model = model
 	applies := func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model) }
 	if !slices.ContainsFunc(p.Scenes, applies) {
-		bypass("no_scene")
-		return
+		count.Outcome = "no_scene"
+		s.observeIngress(r.Context(), count)
+		s.recordCount(count)
+		return bodyReader, true
 	}
-	meta, err = protocol.ExtractParsed(r.URL.Path, &parsed)
+	meta, err := protocol.ExtractParsed(r.URL.Path, &parsed)
 	if err != nil {
+		_ = bodyReader.Close()
 		count.Outcome = "invalid_json"
 		s.observeIngress(r.Context(), count)
 		s.recordCount(count)
+		setLocalID()
 		http.Error(w, "invalid JSON request", http.StatusBadRequest)
-		return
+		return nil, false
 	}
-	blockPlan = sessionPlanForParsedRequest(r, credential, s.clientIP(r), &parsed, meta.Protocol)
+	blockPlan := sessionPlanForParsedRequest(r, credential, s.clientIP(r), &parsed, meta.Protocol)
 	res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
 	if res.canceled {
-		return
+		_ = bodyReader.Close()
+		abortCanceledRequest(w, r)
+		return nil, false
 	}
 	if res.blocked {
+		_ = bodyReader.Close()
 		writeBlock(w, meta.Protocol, requestID, res.blockMessage)
-		return
+		return nil, false
 	}
-	s.forward(w, r)
+	return bodyReader, true
 }
 
 func (s *Server) applyForwardedHeaders(dst http.Header, in *http.Request) {
@@ -542,6 +719,9 @@ type turnResult struct {
 }
 
 func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, contentType string, requestBytes int64, p policy.Policy, state *forwardState, meta protocol.Request, count Count, blockPlan sessionBlockPlan, applies func(policy.Scene) bool) turnResult {
+	if ctx.Err() != nil {
+		return turnResult{canceled: true}
+	}
 	count.UserInput = meta.Text != ""
 	s.observeIngress(ctx, count)
 	credential := ""
@@ -581,6 +761,9 @@ func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, c
 				outcome:      count.Outcome,
 			}
 		}
+		if ctx.Err() != nil {
+			return turnResult{canceled: true}
+		}
 	}
 	if meta.Text == "" {
 		count.Outcome = "no_text"
@@ -591,6 +774,8 @@ func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, c
 		if provider, ok := s.Store.(KeySampleRateProvider); ok {
 			rate, err := provider.KeySampleRate(ctx, state.key)
 			switch {
+			case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+				return turnResult{canceled: true}
 			case err != nil:
 				slog.Warn("key sampling lookup failed; review continues", "error", err)
 			case rate < 0 || rate > 100:
@@ -611,8 +796,17 @@ func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, c
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return turnResult{canceled: true}
+	}
 	if !slices.ContainsFunc(p.Scenes, func(scene policy.Scene) bool { return applies(scene) && scene.Mode() == policy.Blocking }) {
-		if !s.startReview(event, p, count, blockPlan) {
+		asyncPlan := blockPlan.detachForAsync(event.SessionSource != "")
+		if asyncPlan.derive != nil {
+			event.sessionPlan = &asyncPlan
+		} else {
+			event.sessionPlan = nil
+		}
+		if !s.startReview(event, p, count, asyncPlan) {
 			count.Outcome = "review_busy"
 			now := time.Now().Unix()
 			last := s.reviewBusyLoggedAt.Load()
@@ -706,7 +900,9 @@ func (s *Server) writeEvent(ctx context.Context, e Event) {
 	if e.TextPreview == "" && previewChars != nil && *previewChars > 0 {
 		e.TextPreview = truncateRunes(strings.TrimSpace(e.Text), *previewChars)
 	}
-	if err := s.Store.WriteEvent(ctx, e); err != nil {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := s.Store.WriteEvent(writeCtx, e); err != nil {
 		slog.Error("record event failed", "error", err, "request_id", e.RequestID)
 	}
 }
@@ -740,41 +936,6 @@ func truncateRunes(text string, length int) string {
 	return text
 }
 
-func readRequestBody(body io.Reader, contentLength, maxBodyBytes int64) ([]byte, error) {
-	const maxPrealloc = 1 << 20
-	if contentLength <= 0 {
-		return io.ReadAll(body)
-	}
-	initial := contentLength
-	if maxBodyBytes > 0 && initial > maxBodyBytes+1 {
-		initial = maxBodyBytes + 1
-	}
-	if initial > maxPrealloc {
-		initial = maxPrealloc
-	}
-	buf := make([]byte, 0, initial+1)
-	for {
-		if len(buf) == cap(buf) {
-			// Grow cleanly if actual body exceeds initial Content-Length or maxPrealloc.
-			nextCap := cap(buf) * 2
-			if nextCap < 512 {
-				nextCap = 512
-			}
-			grown := make([]byte, len(buf), nextCap)
-			copy(grown, buf)
-			buf = grown
-		}
-		n, err := body.Read(buf[len(buf):cap(buf)])
-		buf = buf[:len(buf)+n]
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return buf, nil
-			}
-			return buf, err
-		}
-	}
-}
-
 func requestHeader(r *http.Request, keys ...string) string {
 	for _, key := range keys {
 		if value := strings.TrimSpace(r.Header.Get(key)); value != "" {
@@ -798,6 +959,20 @@ func writeBlock(w http.ResponseWriter, protocolName, requestID, message string) 
 		result = map[string]any{"type": "error", "error": map[string]any{"type": "permission_error", "code": "prompt_guard_blocked", "message": message}}
 	case "openai_responses":
 		result = map[string]any{"error": map[string]any{"type": "api_error", "code": "prompt_guard_blocked", "message": message}}
+	case "gemini":
+		result = map[string]any{
+			"error": map[string]any{
+				"code":    http.StatusForbidden,
+				"message": message,
+				"status":  "PERMISSION_DENIED",
+				"details": []map[string]any{{
+					"@type":    "type.googleapis.com/google.rpc.ErrorInfo",
+					"reason":   "prompt_guard_blocked",
+					"domain":   "sael.prompt_guard",
+					"metadata": map[string]string{"request_id": requestID},
+				}},
+			},
+		}
 	default:
 		result = map[string]any{"error": map[string]any{"type": "permission_error", "code": "prompt_guard_blocked", "message": message}}
 	}

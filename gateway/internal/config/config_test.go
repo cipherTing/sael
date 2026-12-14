@@ -99,10 +99,26 @@ func TestRedisSettingsEncodePasswordAndRequireConnection(t *testing.T) {
 }
 
 func TestIngressSafetySettingsRejectInvalidValues(t *testing.T) {
-	for key, value := range map[string]string{"MAX_REQUEST_BODY_SIZE": "0", "MAX_HEADER_BYTES": "-1", "READ_HEADER_TIMEOUT": "-1s", "IDLE_TIMEOUT": "oops", "ASYNC_REVIEW_CONCURRENCY": "0"} {
+	for key, value := range map[string]string{"MAX_REQUEST_BODY_SIZE": "0", "MAX_INFLIGHT_BODY_BYTES": "0", "MAX_HEADER_BYTES": "-1", "READ_HEADER_TIMEOUT": "-1s", "IDLE_TIMEOUT": "oops", "ASYNC_REVIEW_CONCURRENCY": "0"} {
 		env := map[string]string{"DATABASE_URL": "postgres://example", "ADMIN_PASSWORD": "secret", "REDIS_URL": "redis://localhost", key: value}
 		if _, err := Load(func(k string) string { return env[k] }); err == nil {
 			t.Errorf("accepted %s=%s", key, value)
 		}
+	}
+}
+
+func TestMaxInFlightBodyBytesConfig(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://example", "ADMIN_PASSWORD": "secret", "REDIS_URL": "redis://localhost"}
+	cfg, err := Load(func(k string) string { return base[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxInFlightBodyBytes != 512<<20 {
+		t.Fatalf("default MaxInFlightBodyBytes=%d, want %d", cfg.MaxInFlightBodyBytes, int64(512<<20))
+	}
+	base["MAX_INFLIGHT_BODY_BYTES"] = "1073741824"
+	cfg, err = Load(func(k string) string { return base[k] })
+	if err != nil || cfg.MaxInFlightBodyBytes != 1<<30 {
+		t.Fatalf("custom MaxInFlightBodyBytes=%d err=%v, want 1 GiB", cfg.MaxInFlightBodyBytes, err)
 	}
 }

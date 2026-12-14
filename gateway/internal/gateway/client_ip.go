@@ -15,7 +15,7 @@ func (s *Server) clientIP(r *http.Request) string {
 	if !s.trustsProxy(peer) {
 		return peer.String()
 	}
-	forwarded := r.Header.Get("X-Forwarded-For")
+	forwarded := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
 	if forwarded == "" {
 		return peer.String()
 	}

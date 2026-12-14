@@ -6,14 +6,10 @@ import (
 	"github.com/cipherTing/sael/gateway/internal/gateway"
 )
 
-// RiskSources reads indexed metadata, never the retained prompt bodies. Each
-// hit is one request; matching several scenes does not multiply its count.
-func (s *PG) RiskSources(ctx context.Context, f gateway.AnalyticsFilter) (gateway.RiskSources, error) {
-	out := gateway.RiskSources{Keys: []gateway.RiskKeySource{}, IPs: []gateway.RiskIPSource{}}
-	rows, err := s.pool.Query(ctx, `WITH filtered AS MATERIALIZED (
+const riskSourcesQuery = `WITH filtered AS MATERIALIZED (
  SELECT risk_credential_id, risk_client_ip FROM audit_events
  WHERE kind='hit' AND request_source='gateway' AND time >= $1 AND time < $2
- AND risk_protocol IN ('openai_chat','openai_responses','anthropic','openai_images','openai_images_generations','openai_images_edits')
+ AND risk_protocol IN ('openai_chat','openai_responses','anthropic','openai_images','openai_images_generations','openai_images_edits','gemini')
  AND ($3='' OR risk_protocol=$3 OR ($3='openai_images' AND risk_protocol IN ('openai_images_generations','openai_images_edits')))
  AND ($4='' OR risk_model=$4)
  ) SELECT source_type, source, n FROM (
@@ -24,7 +20,13 @@ func (s *PG) RiskSources(ctx context.Context, f gateway.AnalyticsFilter) (gatewa
  SELECT 'ip' AS source_type, source, n FROM (
  SELECT risk_client_ip AS source,count(*) AS n FROM filtered WHERE risk_client_ip<>'' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 10
  ) ips
- ) sources ORDER BY source_type,n DESC,source`, f.Since, f.Until, f.Endpoint, f.Model)
+ ) sources ORDER BY source_type,n DESC,source`
+
+// RiskSources reads indexed metadata, never the retained prompt bodies. Each
+// hit is one request; matching several scenes does not multiply its count.
+func (s *PG) RiskSources(ctx context.Context, f gateway.AnalyticsFilter) (gateway.RiskSources, error) {
+	out := gateway.RiskSources{Keys: []gateway.RiskKeySource{}, IPs: []gateway.RiskIPSource{}}
+	rows, err := s.pool.Query(ctx, riskSourcesQuery, f.Since, f.Until, f.Endpoint, f.Model)
 	if err != nil {
 		return out, err
 	}

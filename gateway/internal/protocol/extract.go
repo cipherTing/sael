@@ -39,6 +39,7 @@ var Endpoints = []Endpoint{
 	{"openai_responses", "Responses", "/v1/responses"},
 	{"anthropic", "Messages", "/v1/messages"},
 	{"openai_images", "Images", "/v1/images/generations"},
+	{"gemini", "Gemini", "/v1beta/models"},
 }
 
 // Monitored distinguishes audited formats from transparent passthrough traffic.
@@ -59,15 +60,15 @@ func Supported(path string) bool {
 // Name returns the protocol label for a supported route.
 func Name(path string) string {
 	switch path {
-	case "/v1/chat/completions":
+	case "/v1/chat/completions", "/chat/completions":
 		return "openai_chat"
-	case "/v1/responses":
+	case "/v1/responses", "/responses", "/backend-api/codex/responses":
 		return "openai_responses"
 	case "/v1/messages":
 		return "anthropic"
-	case "/v1/images/generations":
+	case "/v1/images/generations", "/images/generations":
 		return "openai_images_generations"
-	case "/v1/images/edits":
+	case "/v1/images/edits", "/images/edits":
 		return "openai_images_edits"
 	case "/v1/images/variations":
 		return "openai_images_variations"
@@ -103,13 +104,14 @@ var guardedTopLevelKeys = []string{
 // ExtractWithContentType extracts only text needed by the classifier. Multipart
 // image bytes are deliberately skipped; only the prompt field is retained.
 func ExtractWithContentType(path, contentType string, body []byte) (Request, error) {
-	if !Supported(path) {
+	protocolName := Name(path)
+	if protocolName == "" {
 		return Request{}, ErrUnsupported
 	}
 	isMultipartImages := strings.HasPrefix(strings.ToLower(contentType), "multipart/") &&
-		(path == "/v1/images/edits" || path == "/v1/images/variations")
+		(protocolName == "openai_images_edits" || protocolName == "openai_images_variations")
 	if isMultipartImages {
-		out := Request{Protocol: Name(path), HasNonText: true}
+		out := Request{Protocol: protocolName, HasNonText: true}
 		model, prompt, stream, parameters, err := multipartImageFields(contentType, body)
 		if err != nil {
 			return Request{}, err
@@ -118,7 +120,7 @@ func ExtractWithContentType(path, contentType string, body []byte) (Request, err
 		out.Text = prompt
 		out.Stream = stream
 		out.Parameters = parameters
-		if path == "/v1/images/variations" {
+		if protocolName == "openai_images_variations" {
 			out.Text = ""
 		}
 		return out, nil
@@ -168,18 +170,19 @@ func ExtractParsed(path string, parsed *ParsedJSON) (Request, error) {
 			return Request{}, err
 		}
 	}
+	protocolName := Name(path)
 	out := Request{
 		Model:      model,
 		Stream:     stream,
-		Protocol:   Name(path),
+		Protocol:   protocolName,
 		Parameters: extractParametersParsed(path, parsed),
 	}
-	switch path {
-	case "/v1/chat/completions":
+	switch protocolName {
+	case "openai_chat":
 		if raw, ok := parsed.Raw(FieldMessages); ok {
 			out.Text, out.HasNonText = lastMessage(raw, "text")
 		}
-	case "/v1/responses":
+	case "openai_responses":
 		if raw, ok := parsed.Raw(FieldInput); ok {
 			if len(raw) > 0 && raw[0] == '"' {
 				if text, err := DecodeJSONString(raw); err == nil {
@@ -189,25 +192,26 @@ func ExtractParsed(path string, parsed *ParsedJSON) (Request, error) {
 				out.Text, out.HasNonText = lastResponsesInput(raw)
 			}
 		}
-	case "/v1/messages":
+	case "anthropic":
 		if raw, ok := parsed.Raw(FieldMetadata); ok {
 			out.SessionID = AnthropicSessionID(raw)
 		}
 		if raw, ok := parsed.Raw(FieldMessages); ok {
 			out.Text, out.HasNonText = lastAnthropicUserMessage(raw)
 		}
-	case "/v1/images/generations":
+	case "openai_images_generations":
 		out.Text = strings.TrimSpace(prompt)
 		out.HasNonText = false
-	case "/v1/images/edits", "/v1/images/variations":
+	case "openai_images_edits", "openai_images_variations":
 		out.HasNonText = true
 		out.Text = strings.TrimSpace(prompt)
-		if path == "/v1/images/variations" {
+		if protocolName == "openai_images_variations" {
 			out.Text = ""
 		}
-	default:
-		out.Model = geminiModel(path)
-		out.Stream = strings.HasSuffix(path, ":streamGenerateContent")
+	case "gemini":
+		gModel, gAction := parseGeminiModelAction(path)
+		out.Model = gModel
+		out.Stream = gAction == "streamGenerateContent"
 		if raw, ok := parsed.Raw(FieldContents); ok {
 			out.Text, out.HasNonText = lastGeminiContent(raw)
 		}
@@ -221,19 +225,24 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 		return "", "", false, options, err
 	}
 	if mediaType != "multipart/form-data" || params["boundary"] == "" {
-		return "", "", false, options, nil
+		return "", "", false, options, errors.New("invalid multipart form data")
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 	seenModel := false
 	seenPrompt := false
+	seenParts := 0
 	for {
 		part, err := reader.NextPart()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if seenParts == 0 && len(bytes.TrimSpace(body)) > 0 && !bytes.Contains(body, []byte("--"+params["boundary"])) {
+					return "", "", false, options, errors.New("invalid multipart form data")
+				}
 				break
 			}
 			return "", "", false, options, err
 		}
+		seenParts++
 		name := part.FormName()
 		if (name != "model" && name != "prompt" && name != "stream" && name != "size" && name != "quality" && name != "n" && name != "output_format") || part.FileName() != "" {
 			_ = part.Close()
@@ -241,10 +250,10 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 		}
 		data, readErr := io.ReadAll(part)
 		_ = part.Close()
-		value := string(data)
 		if readErr != nil {
-			continue
+			return "", "", false, options, readErr
 		}
+		value := string(data)
 		switch name {
 		case "model":
 			if seenModel {
@@ -275,18 +284,51 @@ func multipartImageFields(contentType string, body []byte) (model, prompt string
 	return model, prompt, stream, options, nil
 }
 
-func geminiModel(path string) string {
+func parseGeminiModelAction(path string) (model, action string) {
 	const prefix = "/v1beta/models/"
 	if !strings.HasPrefix(path, prefix) {
-		return ""
+		return "", ""
 	}
-	name := strings.TrimPrefix(path, prefix)
-	for _, suffix := range []string{":generateContent", ":streamGenerateContent"} {
-		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
-			return strings.TrimSuffix(name, suffix)
+	rest := strings.TrimPrefix(path, prefix)
+	if rest == "" {
+		return "", ""
+	}
+	// Align with sub2api parseGeminiModelAction: standard {model}:{action} or fallback {model}/{action}.
+	if i := strings.IndexByte(rest, ':'); i > 0 && i < len(rest)-1 {
+		model, action = rest[:i], rest[i+1:]
+	} else if i := strings.IndexByte(rest, '/'); i > 0 && i < len(rest)-1 {
+		model, action = rest[:i], rest[i+1:]
+	} else {
+		return "", ""
+	}
+	if action != "generateContent" && action != "streamGenerateContent" {
+		return "", ""
+	}
+	if !isSafeGeminiModelSegment(model) {
+		return "", ""
+	}
+	return model, action
+}
+
+func isSafeGeminiModelSegment(model string) bool {
+	if model == "" || model == "." || model == ".." || len(model) > 256 {
+		return false
+	}
+	if strings.Contains(model, "..") {
+		return false
+	}
+	for i := 0; i < len(model); i++ {
+		c := model[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || c == ':' {
+			return false
 		}
 	}
-	return ""
+	return true
+}
+
+func geminiModel(path string) string {
+	model, _ := parseGeminiModelAction(path)
+	return model
 }
 
 func lastMessage(raw json.RawMessage, textType string) (string, bool) {
@@ -527,10 +569,22 @@ func lastGeminiContent(raw json.RawMessage) (string, bool) {
 			nonText = true
 			continue
 		}
-		if rawText, ok := part["text"]; ok {
+		var rawText json.RawMessage
+		hasText := false
+		for k, v := range part {
+			if strings.EqualFold(k, "text") {
+				rawText = v
+				hasText = true
+				break
+			}
+		}
+		if hasText {
 			var value string
-			if json.Unmarshal(rawText, &value) == nil && strings.TrimSpace(value) != "" {
-				texts = append(texts, strings.TrimSpace(value))
+			if json.Unmarshal(rawText, &value) == nil {
+				trimmed := strings.TrimSpace(value)
+				if trimmed != "" && !strings.Contains(trimmed, "<system-reminder>") {
+					texts = append(texts, trimmed)
+				}
 			}
 			if len(part) > 1 {
 				nonText = true
