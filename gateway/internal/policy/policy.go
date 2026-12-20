@@ -31,6 +31,23 @@ var Questions = []Question{
 	{"gore", "score", 3},
 }
 
+var (
+	knownQuestions = func() map[string]Question {
+		m := make(map[string]Question, len(Questions))
+		for _, q := range Questions {
+			m[q.Key] = q
+		}
+		return m
+	}()
+	questionIndex = func() map[string]int {
+		m := make(map[string]int, len(Questions))
+		for i, q := range Questions {
+			m[q.Key] = i
+		}
+		return m
+	}()
+)
+
 // Action determines whether a hit is forwarded or blocked.
 type Action string
 
@@ -147,18 +164,25 @@ func RequiredQuestions(p Policy, endpoint, model string) []string {
 	if !p.Enabled {
 		return nil
 	}
-	needed := make(map[string]bool)
+	var needed [16]bool
+	count := 0
 	for _, scene := range p.Scenes {
 		if !scene.Active() || (endpoint != "" && !scene.AppliesTo(endpoint)) || !scene.AppliesToModel(model) {
 			continue
 		}
 		for _, condition := range scene.Conditions {
-			needed[condition.Question] = true
+			if idx, ok := questionIndex[condition.Question]; ok && !needed[idx] {
+				needed[idx] = true
+				count++
+			}
 		}
 	}
-	keys := make([]string, 0, len(needed))
-	for _, question := range Questions {
-		if needed[question.Key] {
+	if count == 0 {
+		return nil
+	}
+	keys := make([]string, 0, count)
+	for i, question := range Questions {
+		if needed[i] {
 			keys = append(keys, question.Key)
 		}
 	}
@@ -176,6 +200,7 @@ type Policy struct {
 	PreviewChars       *int               `json:"preview_chars"`
 	RetentionDays      *int               `json:"retention_days"`
 	BlockMessage       string             `json:"block_message,omitempty"`
+	UpdatedAt          time.Time          `json:"updated_at,omitzero"`
 }
 
 // DefaultBlockMessage is the client-facing text used when no template is configured.
@@ -313,10 +338,6 @@ func Validate(p Policy) error {
 	if p.RetentionDays != nil && (*p.RetentionDays < 1 || *p.RetentionDays > 3650) {
 		return errors.New("retention days must be 1–3650")
 	}
-	known := map[string]Question{}
-	for _, q := range Questions {
-		known[q.Key] = q
-	}
 	if p.Enabled && len(p.Scenes) == 0 {
 		return errors.New("at least one scene is required to enable review")
 	}
@@ -370,7 +391,7 @@ func Validate(p Policy) error {
 		}
 		chosen := map[string]bool{}
 		for _, condition := range scene.Conditions {
-			q, ok := known[condition.Question]
+			q, ok := knownQuestions[condition.Question]
 			if !ok || chosen[condition.Question] {
 				return fmt.Errorf("invalid question %q in scene %s", condition.Question, scene.Name)
 			}
@@ -442,14 +463,11 @@ func EvaluatePredicates(p Policy, facts map[ConditionKey]bool, endpoint, model s
 }
 
 func evaluateConditions(p Policy, endpoint, requestModel string, compare func(Condition) (*float64, bool, error)) (Decision, []SceneTrace, error) {
-	if err := Validate(p); err != nil {
-		return Decision{}, nil, err
-	}
 	decision := Decision{Action: Allow, Hits: []Hit{}, AlsoMatched: []string{}}
-	traces := []SceneTrace{}
 	if !p.Enabled {
-		return decision, traces, nil
+		return decision, []SceneTrace{}, nil
 	}
+	traces := make([]SceneTrace, 0, len(p.Scenes))
 	for i, scene := range p.Scenes {
 		trace := SceneTrace{ID: scene.ID, Name: scene.Name, Status: "not_matched", Conditions: []ConditionTrace{}}
 		if decision.SceneID != "" {
@@ -531,26 +549,23 @@ func ValidateAnswersFor(answers []Answer, required []string) error {
 
 func checkedAnswersFor(answers []Answer, required []string, exact bool) (map[string]Answer, error) {
 	byKey := make(map[string]Answer, len(answers))
-	known := map[string]Question{}
-	for _, q := range Questions {
-		known[q.Key] = q
-	}
-	wanted := make(map[string]bool, len(required))
+	var wanted [16]bool
 	for _, key := range required {
-		if _, ok := known[key]; !ok || wanted[key] {
+		idx, ok := questionIndex[key]
+		if !ok || wanted[idx] {
 			return nil, fmt.Errorf("invalid requested question %q", key)
 		}
-		wanted[key] = true
+		wanted[idx] = true
 	}
 	for _, answer := range answers {
-		q, ok := known[answer.Question]
+		q, ok := knownQuestions[answer.Question]
 		if !ok || q.Type != answer.Type || math.IsNaN(answer.Value) || math.IsInf(answer.Value, 0) || answer.Value < 0 || answer.Value > q.Max {
 			return nil, fmt.Errorf("invalid answer for %s", answer.Question)
 		}
 		if _, duplicate := byKey[answer.Question]; duplicate {
 			return nil, fmt.Errorf("duplicate answer for %s", answer.Question)
 		}
-		if exact && !wanted[answer.Question] {
+		if exact && !wanted[questionIndex[answer.Question]] {
 			return nil, fmt.Errorf("unexpected answer for %s", answer.Question)
 		}
 		byKey[answer.Question] = answer

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,20 +162,119 @@ func TestReviewAPIStatsAreIndependentFromGatewayCounts(t *testing.T) {
 	}
 }
 
-func TestReviewAPIAllowsOverCharacterLimitWithoutCallingClassifier(t *testing.T) {
+func TestReviewAPIFoldsOverCharacterLimitAndModerates(t *testing.T) {
 	s, st, classifier, _ := reviewAPIFixture(t)
-	st.jev.MaxInputChars = 5
-	w := sendReviewAPI(s, `{"input":"你好世界啊!"}`)
+	st.jev.MaxInputChars = 80
+	classifier.answers = fullAnswers(map[string]float64{"cyber_abuse": 0.9})
+	longInput := "HEAD_INFO " + strings.Repeat("filler ", 40) + "ATTACK_TAIL"
+	raw, _ := json.Marshal(map[string]string{"input": longInput})
+
+	w := sendReviewAPI(s, string(raw))
 	var response map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if w.Code != http.StatusOK || response["flagged"] != false || response["action"] != "allow" || classifier.calls != 0 {
-		t.Fatalf("over-limit HTTP review was not allowed without Jev: status=%d calls=%d body=%s", w.Code, classifier.calls, w.Body.String())
+	if w.Code != http.StatusOK || response["flagged"] != true || response["action"] != "block" || classifier.calls != 1 {
+		t.Fatalf("over-limit HTTP review failed open instead of folding & blocking: status=%d calls=%d body=%s", w.Code, classifier.calls, w.Body.String())
 	}
-	if len(st.events) != 0 || len(st.stats) != 1 || st.stats[0].Outcome != "allowed" || len(st.counts) != 0 {
-		t.Fatalf("over-limit request accounting is wrong: events=%+v stats=%+v counts=%+v", st.events, st.stats, st.counts)
+	if response["folded"] != true || int(response["original_chars"].(float64)) != len([]rune(longInput)) || int(response["omitted_chars"].(float64)) <= 0 {
+		t.Fatalf("missing folding metadata in review API response: %s", w.Body.String())
 	}
+	if len([]rune(classifier.text)) > 80 {
+		t.Fatalf("review API sent unfolded text to classifier: %d runes", len([]rune(classifier.text)))
+	}
+	if len(st.events) != 1 || !st.events[0].TextFolded || st.events[0].Transport != "http" || len(st.stats) != 1 || st.stats[0].Outcome != "blocked" {
+		t.Fatalf("over-limit review API accounting wrong: events=%+v stats=%+v", st.events, st.stats)
+	}
+
+	// Normal-length input omits folded/original_chars/omitted_chars for backward compatibility.
+	classifier.answers = fullAnswers(nil)
+	w2 := sendReviewAPI(s, `{"input":"short safe text"}`)
+	var normalResp map[string]any
+	if err := json.Unmarshal(w2.Body.Bytes(), &normalResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasFolded := normalResp["folded"]; hasFolded {
+		t.Fatalf("unfolded response should omit folded field: %s", w2.Body.String())
+	}
+}
+
+func TestReviewAPIEnforcesBodyBudgetTimeoutAndConfigurableConcurrency(t *testing.T) {
+	t.Run("in_flight_body_budget", func(t *testing.T) {
+		s, _, _, _ := reviewAPIFixture(t)
+		s.MaxInFlightBodyBytes = 32
+		// Exhaust budget externally to simulate concurrent large uploads.
+		if !s.tryReserveBodyBytes(32) {
+			t.Fatal("failed to reserve budget")
+		}
+		defer s.inFlightBodyBytes.Add(-32)
+
+		w := sendReviewAPI(s, `{"input":"hello world"}`)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 on exhausted body budget, got status=%d retry=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+		}
+	})
+
+	t.Run("releases_body_budget_after_request", func(t *testing.T) {
+		s, _, _, _ := reviewAPIFixture(t)
+		s.MaxInFlightBodyBytes = 4096
+		w := sendReviewAPI(s, `{"input":"hello world"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if cur := s.inFlightBodyBytes.Load(); cur != 0 {
+			t.Fatalf("inFlightBodyBytes leaked: %d", cur)
+		}
+	})
+
+	t.Run("body_read_timeout_returns_408", func(t *testing.T) {
+		s, _, _, _ := reviewAPIFixture(t)
+		s.BodyReadTimeout = 100 * time.Millisecond
+		ts := httptest.NewServer(s)
+		defer ts.Close()
+
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/moderations", pr)
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", "application/json")
+		go func() {
+			_, _ = pw.Write([]byte(`{"input":"partial`))
+			// Stall without closing so BodyReadTimeout triggers.
+		}()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("stalled body status=%d, want 408", resp.StatusCode)
+		}
+	})
+
+	t.Run("configurable_concurrency_limit", func(t *testing.T) {
+		s, _, _, _ := reviewAPIFixture(t)
+		if s.ReviewAPIMaxConcurrent != 256 {
+			t.Fatalf("default ReviewAPIMaxConcurrent=%d, want 256", s.ReviewAPIMaxConcurrent)
+		}
+		s.ReviewAPIMaxConcurrent = 1
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		s.Classifier = &parallelClassifier{arrived: entered, release: release}
+
+		done := make(chan int, 1)
+		go func() {
+			w := sendReviewAPI(s, `{"input":"first"}`)
+			done <- w.Code
+		}()
+		<-entered
+		w2 := sendReviewAPI(s, `{"input":"second"}`)
+		close(release)
+		firstCode := <-done
+		if firstCode != http.StatusOK || w2.Code != http.StatusTooManyRequests {
+			t.Fatalf("first=%d second=%d, want 200 and 429", firstCode, w2.Code)
+		}
+	})
 }
 
 func reviewAPIFixture(t *testing.T) (*Server, *reviewAPIStore, *testClassifier, *int) {

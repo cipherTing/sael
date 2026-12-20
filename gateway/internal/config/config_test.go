@@ -122,3 +122,51 @@ func TestMaxInFlightBodyBytesConfig(t *testing.T) {
 		t.Fatalf("custom MaxInFlightBodyBytes=%d err=%v, want 1 GiB", cfg.MaxInFlightBodyBytes, err)
 	}
 }
+
+func TestGuardrailAndClassifierModeDefaultsAndOverrides(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://example", "ADMIN_PASSWORD": "secret", "REDIS_URL": "redis://localhost"}
+	cfg, err := Load(func(k string) string { return base[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AsyncReviewConcurrency != 1024 {
+		t.Fatalf("default AsyncReviewConcurrency=%d, want 1024", cfg.AsyncReviewConcurrency)
+	}
+	if cfg.ReviewAPIMaxConcurrent != 256 {
+		t.Fatalf("default ReviewAPIMaxConcurrent=%d, want 256", cfg.ReviewAPIMaxConcurrent)
+	}
+	if cfg.UpstreamMaxIdleConnsPerHost != 512 {
+		t.Fatalf("default UpstreamMaxIdleConnsPerHost=%d, want 512", cfg.UpstreamMaxIdleConnsPerHost)
+	}
+	if cfg.AdminMaxBodyBytes != 2<<20 {
+		t.Fatalf("default AdminMaxBodyBytes=%d, want 2 MiB", cfg.AdminMaxBodyBytes)
+	}
+	if cfg.ClassifierMode != "in_process" {
+		t.Fatalf("default ClassifierMode=%q, want in_process", cfg.ClassifierMode)
+	}
+
+	base["ASYNC_REVIEW_CONCURRENCY"] = "2048"
+	base["REVIEW_API_MAX_CONCURRENT"] = "128"
+	base["UPSTREAM_MAX_IDLE_CONNS_PER_HOST"] = "768"
+	base["ADMIN_MAX_BODY_BYTES"] = "4194304"
+	base["SAEL_CLASSIFIER_MODE"] = "cli"
+	cfg, err = Load(func(k string) string { return base[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AsyncReviewConcurrency != 2048 || cfg.ReviewAPIMaxConcurrent != 128 || cfg.UpstreamMaxIdleConnsPerHost != 768 || cfg.AdminMaxBodyBytes != 4<<20 || cfg.ClassifierMode != "cli" {
+		t.Fatalf("unexpected overridden config: %+v", cfg)
+	}
+
+	for key, bad := range map[string]string{
+		"REVIEW_API_MAX_CONCURRENT":        "0",
+		"UPSTREAM_MAX_IDLE_CONNS_PER_HOST": "-5",
+		"ADMIN_MAX_BODY_BYTES":             "0",
+		"SAEL_CLASSIFIER_MODE":             "unknown",
+	} {
+		env := map[string]string{"DATABASE_URL": "postgres://example", "ADMIN_PASSWORD": "secret", "REDIS_URL": "redis://localhost", key: bad}
+		if _, err := Load(func(k string) string { return env[k] }); err == nil {
+			t.Errorf("accepted invalid %s=%q", key, bad)
+		}
+	}
+}

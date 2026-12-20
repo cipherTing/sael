@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,8 +21,15 @@ type reviewAPIRequest struct {
 	Endpoint string `json:"endpoint,omitempty"`
 }
 
-// A separate admission gate keeps synchronous API calls from exhausting the CLI pool.
-const reviewAPIMaxConcurrent = 64
+// A separate admission gate keeps synchronous API calls from exhausting classifier capacity.
+const defaultReviewAPIMaxConcurrent = 256
+
+func (s *Server) effectiveReviewAPIMaxConcurrent() int {
+	if s != nil && s.ReviewAPIMaxConcurrent > 0 {
+		return s.ReviewAPIMaxConcurrent
+	}
+	return defaultReviewAPIMaxConcurrent
+}
 
 func (s *Server) reviewAPI(w http.ResponseWriter, r *http.Request) {
 	started := time.Now().UTC()
@@ -68,25 +76,25 @@ func (s *Server) reviewAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stat.APIKeyID = key.ID
-	if s.reviewAPIActive.Add(1) > reviewAPIMaxConcurrent {
+	if s.reviewAPIActive.Add(1) > int64(s.effectiveReviewAPIMaxConcurrent()) {
 		s.reviewAPIActive.Add(-1)
 		w.Header().Set("Retry-After", "1")
 		writeReviewAPIError(w, 429, "review_api_busy", "审核请求过多，请稍后重试")
 		return
 	}
 	defer s.reviewAPIActive.Add(-1)
-	input, status, err := s.decodeReviewAPI(w, r)
+	input, rawBytes, status, errCode, err := s.decodeReviewAPI(w, r)
 	if err != nil {
-		if r.Context().Err() != nil {
+		if status != http.StatusRequestTimeout && status != http.StatusServiceUnavailable && r.Context().Err() != nil {
 			abortCanceledRequest(w, r)
 			return
 		}
-		writeReviewAPIError(w, status, "invalid_input", err.Error())
+		writeReviewAPIError(w, status, errCode, err.Error())
 		return
 	}
-	event := Event{ExecutionMode: policy.Blocking, ID: "sael_mod_" + newID(), Time: started, RequestSource: "review_api", ReviewAPIKeyID: key.ID, MaskedKey: key.Masked,
+	event := Event{ExecutionMode: policy.Blocking, ID: "sael_mod_" + newID(), Time: started, RequestSource: "review_api", Transport: "http", ReviewAPIKeyID: key.ID, MaskedKey: key.Masked,
 		Endpoint: "/v1/moderations", Protocol: input.Endpoint, Text: input.Input,
-		InputChars: utf8.RuneCountInString(input.Input), ClientIP: s.clientIP(r), UserAgent: r.UserAgent(), ClientRequestID: r.Header.Get("X-Request-Id"), ContentType: r.Header.Get("Content-Type"), RequestBytes: r.ContentLength}
+		InputChars: utf8.RuneCountInString(input.Input), ClientIP: s.clientIP(r), UserAgent: r.UserAgent(), ClientRequestID: r.Header.Get("X-Request-Id"), ContentType: r.Header.Get("Content-Type"), RequestBytes: rawBytes}
 	event.RequestID = event.ID
 	response, result, reviewed, status := s.evaluateReviewAPI(r.Context(), p, input, event)
 	stat.CacheHit = result.CacheHit
@@ -105,19 +113,48 @@ func (s *Server) reviewAPI(w http.ResponseWriter, r *http.Request) {
 		stat.Scenes = response.Scenes
 		if response.Action == policy.Block {
 			stat.Outcome = "blocked"
+			s.observeBlockForAlert()
 		}
 		s.writeEvent(r.Context(), reviewed)
 	}
 	writeJSON(w, response)
 }
 
-func (s *Server) decodeReviewAPI(w http.ResponseWriter, r *http.Request) (reviewAPIRequest, int, error) {
+func (s *Server) decodeReviewAPI(w http.ResponseWriter, r *http.Request) (reviewAPIRequest, int64, int, string, error) {
 	var input reviewAPIRequest
-	if r.ContentLength > s.MaxBodyBytes {
-		return input, 413, errors.New("请求体超过限制")
+	if s.MaxBodyBytes > 0 && r.ContentLength > s.MaxBodyBytes {
+		return input, 0, http.StatusRequestEntityTooLarge, "invalid_input", errors.New("请求体超过限制")
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.MaxBodyBytes)
-	dec := json.NewDecoder(r.Body)
+	if s.MaxBodyBytes > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, s.MaxBodyBytes)
+	}
+	reservation := s.newBodyBudgetReservation()
+	defer reservation.Release()
+	deadlineBody := newSlidingDeadlineReader(w, r.Body, s.BodyReadTimeout)
+	rawBody, readErr := readRequestBodyWithBudget(deadlineBody, r.ContentLength, s.MaxBodyBytes, reservation)
+	if readErr != nil {
+		deadlineBody.Expire()
+		if errors.Is(readErr, errBodyBudgetExceeded) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "1")
+			return input, 0, http.StatusServiceUnavailable, "review_api_busy", errors.New("审核服务内存负载过高，请稍后重试")
+		}
+		var large *http.MaxBytesError
+		if errors.As(readErr, &large) {
+			w.Header().Set("Connection", "close")
+			return input, 0, http.StatusRequestEntityTooLarge, "invalid_input", errors.New("请求体超过限制")
+		}
+		if isTimeoutErr(readErr) {
+			w.Header().Set("Connection", "close")
+			return input, 0, http.StatusRequestTimeout, "request_timeout", errors.New("请求体读取超时")
+		}
+		return input, 0, http.StatusBadRequest, "invalid_input", errors.New("请求必须是单个 JSON 对象，input 必须是文本")
+	}
+	deadlineBody.Clear()
+	if s.MaxBodyBytes > 0 && int64(len(rawBody)) > s.MaxBodyBytes {
+		return input, 0, http.StatusRequestEntityTooLarge, "invalid_input", errors.New("请求体超过限制")
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(&input)
 	if err == nil {
@@ -130,20 +167,16 @@ func (s *Server) decodeReviewAPI(w http.ResponseWriter, r *http.Request) (review
 		}
 	}
 	if err != nil {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
-			return input, 413, errors.New("请求体超过限制")
-		}
-		return input, 400, errors.New("请求必须是单个 JSON 对象，input 必须是文本")
+		return input, int64(len(rawBody)), http.StatusBadRequest, "invalid_input", errors.New("请求必须是单个 JSON 对象，input 必须是文本")
 	}
 	if strings.TrimSpace(input.Input) == "" {
-		return input, 400, errors.New("input 必须是非空文本")
+		return input, int64(len(rawBody)), http.StatusBadRequest, "invalid_input", errors.New("input 必须是非空文本")
 	}
 	input.Endpoint = strings.TrimSpace(input.Endpoint)
 	if input.Endpoint != "" && !protocol.Monitored(input.Endpoint) {
-		return input, 400, errors.New("endpoint 无效")
+		return input, int64(len(rawBody)), http.StatusBadRequest, "invalid_input", errors.New("endpoint 无效")
 	}
-	return input, 200, nil
+	return input, int64(len(rawBody)), http.StatusOK, "", nil
 }
 
 func (s *Server) evaluateReviewAPI(ctx context.Context, p policy.Policy, input reviewAPIRequest, event Event) (reviewAPIResponse, Count, Event, int) {
@@ -160,12 +193,15 @@ func (s *Server) evaluateReviewAPI(ctx context.Context, p policy.Policy, input r
 	result, decision, reviewed := s.reviewWithEvent(ctx, event, p, Count{ID: event.ID, Time: event.Time, Protocol: input.Endpoint}, false)
 	response := reviewAPIResponse{ID: event.ID, Object: "sael.moderation", Created: event.Time.Unix(), Flagged: decision.SceneID != "", Action: decision.Action,
 		Scenes: reviewAPIScenes(p, decision, []Event{reviewed}), Scores: []ReviewAPIScore{}}
+	if reviewed.TextFolded {
+		response.Folded = true
+		response.OriginalChars = reviewed.InputChars
+		response.OmittedChars = reviewed.OmittedChars
+	}
 	for _, score := range reviewed.Scores {
 		response.Scores = append(response.Scores, ReviewAPIScore{Question: score.Question, Value: score.Value})
 	}
 	switch result.Outcome {
-	case "input_too_long":
-		return response, result, reviewed, 200
 	case "unreviewed", "client_canceled":
 		return response, result, reviewed, 503
 	}

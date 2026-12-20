@@ -10,7 +10,7 @@ import (
 // UpstreamConfig is the saved destination used by the reverse proxy.
 type UpstreamConfig struct {
 	BaseURL   string    `json:"base_url"`
-	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
 func (c UpstreamConfig) target() (*url.URL, error) {
@@ -25,6 +25,6 @@ func (c UpstreamConfig) target() (*url.URL, error) {
 func (c UpstreamConfig) public() any {
 	return struct {
 		BaseURL   string    `json:"base_url"`
-		UpdatedAt time.Time `json:"updated_at"`
+		UpdatedAt time.Time `json:"updated_at,omitzero"`
 	}{c.BaseURL, c.UpdatedAt}
 }

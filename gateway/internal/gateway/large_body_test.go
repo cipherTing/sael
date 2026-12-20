@@ -338,11 +338,15 @@ func TestTransportSettingsAndDisableCompression(t *testing.T) {
 	s := New(&testStore{policy: activePolicy(), upstream: UpstreamConfig{BaseURL: up.URL}}, &testClassifier{answers: fullAnswers(nil)}, "secret")
 	defer s.Close()
 
-	if s.transport.MaxIdleConns != 256 {
-		t.Fatalf("MaxIdleConns=%d, want 256", s.transport.MaxIdleConns)
+	if s.transport.MaxIdleConns != 1024 {
+		t.Fatalf("MaxIdleConns=%d, want 1024", s.transport.MaxIdleConns)
 	}
-	if s.transport.MaxIdleConnsPerHost != 256 {
-		t.Fatalf("MaxIdleConnsPerHost=%d, want 256", s.transport.MaxIdleConnsPerHost)
+	if s.transport.MaxIdleConnsPerHost != 512 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want 512", s.transport.MaxIdleConnsPerHost)
+	}
+	s.SetUpstreamMaxIdleConnsPerHost(768)
+	if s.transport.MaxIdleConnsPerHost != 768 || s.transport.MaxIdleConns < 768 {
+		t.Fatalf("after SetUpstreamMaxIdleConnsPerHost(768): MaxIdleConns=%d PerHost=%d", s.transport.MaxIdleConns, s.transport.MaxIdleConnsPerHost)
 	}
 	if s.transport.IdleConnTimeout != 60*time.Second {
 		t.Fatalf("IdleConnTimeout=%v, want 60s", s.transport.IdleConnTimeout)

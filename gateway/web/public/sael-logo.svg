@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Sael">
+  <defs>
+    <linearGradient id="sael-prism-outer" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="52%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="sael-prism-facet" x1="16" y1="10" x2="48" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="sael-prism-core" x1="32" y1="14" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </linearGradient>
+  </defs>
+  <!-- Faceted Shield-Prism Frame -->
+  <path
+    d="M32 4L55 14.5V31.5C55 46.2 44.9 56.2 32 60C19.1 56.2 9 46.2 9 31.5V14.5L32 4Z"
+    fill="url(#sael-prism-core)"
+    stroke="url(#sael-prism-outer)"
+    stroke-width="2.75"
+    stroke-linejoin="round"
+  />
+  <!-- Upper Left Luminous Facet -->
+  <path
+    d="M32 10L49 17.8V31.2C49 42.3 41.4 50.2 32 53.5V10Z"
+    fill="url(#sael-prism-outer)"
+    fill-opacity="0.14"
+  />
+  <!-- Geometric Interlocked S-Prism Aperture -->
+  <path
+    d="M42.5 22.2L32 16.5L21.5 22.2L32 28.4L42.5 34.6L32 46.8L21.5 40.6"
+    stroke="url(#sael-prism-facet)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Precision Prism Vertex -->
+  <circle cx="32" cy="16.5" r="2.2" fill="#99F6E4"/>
+  <circle cx="32" cy="46.8" r="2.2" fill="#93C5FD"/>
+</svg>

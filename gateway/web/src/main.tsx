@@ -1,17 +1,13 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
-import { TooltipProvider } from "./components/ui/tooltip";
 import App from "./App";
-import "./styles.css";
-import "./console-shell.css";
+import "./styles/globals.css";
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <BrowserRouter>
-      <TooltipProvider>
-        <App />
-      </TooltipProvider>
+      <App />
     </BrowserRouter>
   </React.StrictMode>,
 );

@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cipherTing/sael/gateway/internal/privacy"
 	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
@@ -823,10 +824,24 @@ func (s *Server) sessionBlocked(ctx context.Context, plan sessionBlockPlan) (key
 	return "", ""
 }
 
+type sessionBlockMetaContext struct {
+	SceneID      string
+	SceneName    string
+	Reason       string
+	MaskedKey    string
+	SessionID    string
+	CredentialID string
+}
+
 func (s *Server) rememberSessionBlock(ctx context.Context, plan sessionBlockPlan, ttl time.Duration) {
+	s.rememberSessionBlockWithMeta(ctx, plan, ttl, sessionBlockMetaContext{})
+}
+
+func (s *Server) rememberSessionBlockWithMeta(ctx context.Context, plan sessionBlockPlan, ttl time.Duration, metaCtx sessionBlockMetaContext) {
 	if ttl <= 0 {
 		return
 	}
+	now := time.Now().UTC()
 	transcript := plan.history()
 	keys := make([]string, 0, 4+len(plan.extraKeys))
 	if plan.explicit != "" {
@@ -843,15 +858,17 @@ func (s *Server) rememberSessionBlock(ctx context.Context, plan sessionBlockPlan
 	if transcript.preLatest != "" && transcript.preLatest != transcript.exact {
 		keys = append(keys, transcript.preLatest)
 	}
-	until := time.Now().UTC().Add(ttl)
+	until := now.Add(ttl)
 	// Write the scope marker only after all exact keys succeed. A scope without
 	// its exact blocks could turn a storage failure into a broad overflow block.
 	scope := transcript.scope
 	writeFailed := false
+	allKeys := make([]string, 0, len(keys)+1)
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
+		allKeys = append(allKeys, key)
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		if err := s.Store.PutSessionBlock(ctx, key, until); err != nil {
 			slog.Warn("session freeze write failed", "error", err)
@@ -881,6 +898,60 @@ func (s *Server) rememberSessionBlock(ctx context.Context, plan sessionBlockPlan
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			if err := s.Store.PutSessionBlock(ctx, scope, until); err != nil {
 				slog.Warn("session freeze scope write failed", "error", err)
+			} else {
+				allKeys = append(allKeys, scope)
+			}
+			cancel()
+		}
+	}
+	if !writeFailed && len(allKeys) > 0 {
+		if metaStore, ok := s.Store.(SessionBlockMetaStore); ok {
+			primaryID := allKeys[0]
+			blockScope := "explicit"
+			if plan.explicit != "" {
+				primaryID = plan.explicit
+				blockScope = "explicit"
+			} else if transcript.exact != "" {
+				primaryID = transcript.exact
+				blockScope = "history"
+			}
+			sessionID := strings.TrimSpace(metaCtx.SessionID)
+			if sessionID == "" {
+				sessionID = strings.TrimSpace(plan.sessionID)
+			}
+			if sessionID != "" {
+				sessionID = privacy.RedactText(sessionID)
+			}
+			credentialID := strings.TrimSpace(metaCtx.CredentialID)
+			keyPreview := metaCtx.MaskedKey
+			if keyPreview == "" {
+				if sessionID != "" {
+					keyPreview = shortSessionRef(sessionID)
+				} else {
+					keyPreview = shortSessionRef(primaryID)
+				}
+			}
+			reason := strings.TrimSpace(metaCtx.Reason)
+			if reason == "" {
+				reason = "session_blocked"
+			}
+			meta := SessionBlockMeta{
+				ID:           primaryID,
+				Scope:        blockScope,
+				KeyPreview:   keyPreview,
+				SessionID:    sessionID,
+				CredentialID: credentialID,
+				SceneID:      metaCtx.SceneID,
+				SceneName:    metaCtx.SceneName,
+				Reason:       reason,
+				BlockedAt:    now,
+				ExpiresAt:    until,
+				KeyCount:     len(allKeys),
+				Keys:         allKeys,
+			}
+			mCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if err := metaStore.PutSessionBlockMeta(mCtx, meta); err != nil {
+				slog.Warn("session freeze metadata write failed", "error", err)
 			}
 			cancel()
 		}

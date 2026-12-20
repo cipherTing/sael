@@ -176,3 +176,59 @@ func TestImagesGroupAppliesToBothOperationsAndLegacyVariationCannotBecomeAll(t *
 		t.Fatal("removed endpoint became all endpoints")
 	}
 }
+
+func TestEvaluateHotPathSkipsFullValidation(t *testing.T) {
+	// An invalid BlockMessage placeholder fails explicit Validate(),
+	// but hot-path EvaluateDetailed/EvaluatePredicates must NOT re-run full Validate() per request.
+	p := Policy{
+		Enabled:      true,
+		BlockMessage: "invalid {unsupported_placeholder}",
+		Scenes: []Scene{{
+			ID:         "cyber",
+			Name:       "cyber",
+			Match:      Any,
+			Action:     Block,
+			Conditions: []Condition{{Question: "cyber_abuse", Threshold: 0.5}},
+		}},
+	}
+	if err := Validate(p); err == nil {
+		t.Fatal("explicit Validate must still reject invalid block_message")
+	}
+	d, _, err := EvaluateDetailed(p, answers(map[string]float64{"cyber_abuse": 0.9}), "openai_chat")
+	if err != nil || d.Action != Block || d.SceneID != "cyber" {
+		t.Fatalf("EvaluateDetailed unexpectedly ran full Validate or mis-evaluated: d=%+v err=%v", d, err)
+	}
+	d2, _, err := EvaluatePredicates(p, map[ConditionKey]bool{{Question: "cyber_abuse", Threshold: 0.5}: true}, "openai_chat", "")
+	if err != nil || d2.Action != Block || d2.SceneID != "cyber" {
+		t.Fatalf("EvaluatePredicates unexpectedly ran full Validate or mis-evaluated: d=%+v err=%v", d2, err)
+	}
+}
+
+func TestPolicyUpdatedAtSerializesWithOmitZero(t *testing.T) {
+	p := Policy{Enabled: false}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) == "" || jsonContainsKey(raw, "updated_at") {
+		t.Fatalf("zero UpdatedAt should be omitted: %s", raw)
+	}
+	ts := p.UpdatedAt.Add(1) // non-zero
+	p.UpdatedAt = ts
+	raw, err = json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !jsonContainsKey(raw, "updated_at") {
+		t.Fatalf("non-zero UpdatedAt missing: %s", raw)
+	}
+}
+
+func jsonContainsKey(raw []byte, key string) bool {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
+}

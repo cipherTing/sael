@@ -27,6 +27,9 @@ func TestBatchMergesNormalTrafficWithoutRequestDetailsOrScores(t *testing.T) {
 			}
 		}
 		if r.Kind == "measure" {
+			if r.Metric == "jev_ms" {
+				t.Fatal("dead jev_ms measurement should no longer be emitted")
+			}
 			measures += r.Count
 		}
 		if strings.HasPrefix(r.Metric, "hit_score:") {
@@ -34,7 +37,7 @@ func TestBatchMergesNormalTrafficWithoutRequestDetailsOrScores(t *testing.T) {
 		}
 	}
 	raw, _ := json.Marshal(rows)
-	if counts != 100 || samples != 100 || measures != 200 || len(rows) != 3 || strings.Contains(string(raw), "must-not-persist-id") {
+	if counts != 100 || samples != 100 || measures != 100 || len(rows) != 2 || strings.Contains(string(raw), "must-not-persist-id") {
 		t.Fatalf("wrong aggregate: %s", raw)
 	}
 }

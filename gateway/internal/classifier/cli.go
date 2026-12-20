@@ -112,6 +112,9 @@ func (c *CLI) Close() {
 // Done closes when the owned CLI exits, including unexpected process termination.
 func (c *CLI) Done() <-chan struct{} { return c.done }
 
+// Mode returns "cli".
+func (*CLI) Mode() string { return "cli" }
+
 // Check requires a saved connection snapshot supplied through CheckConfigured.
 func (*CLI) Check(context.Context, string) ([]policy.Answer, error) {
 	return nil, errors.New("saved classifier configuration is required")

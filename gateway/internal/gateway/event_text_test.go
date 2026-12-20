@@ -76,26 +76,53 @@ func TestPreviewOnlyHistoryDeclaresThatFullTextIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestOversizedInputKeepsRedactedFullTextForExplicitReading(t *testing.T) {
-	s, store, _ := makeServer(t, activePolicy(), &testClassifier{})
-	store.jev.MaxInputChars = 3
+func TestOversizedInputStoresRedactedFoldedTextForExplicitReading(t *testing.T) {
+	s, store, _ := makeServer(t, activePolicy(), &testClassifier{answers: fullAnswers(map[string]float64{"cyber_abuse": 0.9})})
+	store.jev.MaxInputChars = 120
 	text := strings.Repeat("中", 600) + " password=never-store user@example.com"
 	raw, _ := json.Marshal(map[string]string{"input": text})
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(raw))))
-	if w.Code != http.StatusCreated || len(store.events) != 1 {
-		t.Fatalf("input warning: %d events=%d", w.Code, len(store.events))
+	if w.Code != http.StatusForbidden || len(store.events) != 1 {
+		t.Fatalf("oversized hit: %d events=%d", w.Code, len(store.events))
 	}
 	e := store.events[0]
-	wantText := strings.Repeat("中", 600) + " password=[已隐藏] [已隐藏]"
-	if e.Kind != "warning" || e.Text != wantText || e.InputChars != utf8.RuneCountInString(text) {
-		t.Fatalf("warning lost redacted full text or original input count: kind=%s len=%d chars=%d", e.Kind, utf8.RuneCountInString(e.Text), e.InputChars)
+	if e.Kind != "hit" || !e.TextFolded || e.OmittedChars <= 0 || e.InputChars != utf8.RuneCountInString(text) || e.JevInputLimit != 120 {
+		t.Fatalf("oversized hit lost folding metadata: kind=%s folded=%v omitted=%d chars=%d limit=%d", e.Kind, e.TextFolded, e.OmittedChars, e.InputChars, e.JevInputLimit)
+	}
+	if utf8.RuneCountInString(e.Text) > 120 {
+		t.Fatalf("stored folded text exceeded limit: %d", utf8.RuneCountInString(e.Text))
+	}
+	if strings.Contains(e.Text, "never-store") || strings.Contains(e.Text, "user@example.com") {
+		t.Fatalf("folded stored text leaked secrets: %q", e.Text)
 	}
 	w = adminRequest(t, s, http.MethodGet, "/admin/events/"+e.ID+"/text", "")
 	var result struct {
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK || result.Text != wantText {
-		t.Fatalf("warning full text: %d %s %v", w.Code, w.Body.String(), err)
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK || result.Text != e.Text {
+		t.Fatalf("folded full text: %d %s %v", w.Code, w.Body.String(), err)
+	}
+}
+
+func TestEventRedactIsIdempotentAndSkipsSecondScan(t *testing.T) {
+	e := Event{
+		Text:            "secret password=alpha user@example.com",
+		UserAgent:       "agent Bearer tok-secret-1234567890",
+		ClientRequestID: "req-1",
+	}
+	e.Redact()
+	if strings.Contains(e.Text, "alpha") || strings.Contains(e.Text, "user@example.com") || strings.Contains(e.UserAgent, "tok-secret") {
+		t.Fatalf("first Redact failed: %+v", e)
+	}
+	firstText := e.Text
+	// Mutating Text after already redacted proves a second Redact() call is an O(1) no-op.
+	e.Text = "user@example.com"
+	e.Redact()
+	if e.Text != "user@example.com" {
+		t.Fatalf("second Redact unexpectedly re-scanned already-redacted event: %q", e.Text)
+	}
+	if firstText == "" {
+		t.Fatal("empty redacted text")
 	}
 }

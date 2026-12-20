@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -1296,8 +1297,10 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 		}
 	})
 
-	t.Run("max_input_chars_fail_open", func(t *testing.T) {
-		cls := &wsSyncClassifier{fn: func(string) ([]policy.Answer, error) {
+	t.Run("max_input_chars_folds_and_blocks", func(t *testing.T) {
+		var seenText string
+		cls := &wsSyncClassifier{fn: func(text string) ([]policy.Answer, error) {
+			seenText = text
 			return fullAnswers(map[string]float64{"cyber_abuse": 0.9}), nil
 		}}
 		_, st, gw, _ := newWSEnv(t, activePolicy(), cls)
@@ -1313,17 +1316,21 @@ func TestWSNonBlockingCacheAndSamplingReuse(t *testing.T) {
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"this exceeds ten characters easily"}`)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := conn.Read(ctx); err != nil {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if cls.CallCount() != 0 {
-			t.Fatalf("over-limit input invoked classifier: %d", cls.CallCount())
+		if !strings.Contains(string(data), "prompt_guard_blocked") {
+			t.Fatalf("over-limit WS hit was not blocked: %s", string(data))
+		}
+		if cls.CallCount() != 1 || utf8.RuneCountInString(seenText) > 10 {
+			t.Fatalf("over-limit WS input was not folded and reviewed: calls=%d seen=%q", cls.CallCount(), seenText)
 		}
 		cnt := readCountTimeout(t, st.counted)
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if cnt.Outcome != "input_too_long" || len(st.events) != 1 || st.events[0].ErrorKind != "classifier_input_too_long" {
-			t.Fatalf("unexpected over-limit record: count=%+v events=%+v", cnt, st.events)
+		if cnt.Outcome != "blocked" || !cnt.Folded || len(st.events) != 1 || !st.events[0].TextFolded || st.events[0].Transport != "ws" {
+			t.Fatalf("unexpected folded WS record: count=%+v events=%+v", cnt, st.events)
 		}
 	})
 }
@@ -4882,4 +4889,75 @@ func TestWSNestedConflictBOMAndFreeformSchemas(t *testing.T) {
 				wsState.sessionModel, wsState.getLastResponseID(), wsState.transcript)
 		}
 	})
+}
+
+func TestInvalidateFrozenSessionsUnfreezesLiveWSConnection(t *testing.T) {
+	p := activePolicy()
+	p.Scenes[0].SessionBlockEnabled = true
+	p.Scenes[0].SessionBlockTTLSeconds = 600
+	c := &testClassifier{answers: fullAnswers(map[string]float64{"cyber_abuse": 0.9})}
+	s, st, _ := makeServer(t, p, c)
+
+	wsState := &wsSessionState{}
+	wsState.lastResponseID.Store("")
+	s.registerWSSession(wsState)
+	defer s.unregisterWSSession(wsState)
+
+	if snap := s.GuardrailsSnapshot(); snap.WSActiveConns != 1 {
+		t.Fatalf("WSActiveConns=%d, want 1", snap.WSActiveConns)
+	}
+
+	cred := CredentialFingerprint(st.upstream.BaseURL, "ws-unfreeze-key")
+	state := &forwardState{config: st.upstream, key: cred, trusted: true}
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", http.NoBody)
+	req.Header.Set("Authorization", "Bearer ws-unfreeze-key")
+	req.Header.Set("Session-Id", "sess-live-1")
+	req.RemoteAddr = "192.0.2.50:1234"
+
+	// Turn 1: triggers block + freezes session in store AND sets wsState.connFrozen.
+	forward, blockErr := s.handleWSTurn(context.Background(), req, state, wsState, websocket.MessageText, []byte(`{"type":"response.create","input":"danger"}`))
+	if forward || blockErr == nil || !wsState.connFrozen.Load() {
+		t.Fatalf("turn 1 did not freeze wsState: forward=%v blockErr=%+v frozen=%v", forward, blockErr, wsState.connFrozen.Load())
+	}
+
+	// Collect frozen keys from store, delete them (simulating admin unfreeze), and call InvalidateFrozenSessions.
+	var deletedKeys []string
+	for k := range st.blocked {
+		deletedKeys = append(deletedKeys, k)
+		delete(st.blocked, k)
+	}
+	s.InvalidateFrozenSessions(deletedKeys...)
+	if wsState.connFrozen.Load() {
+		t.Fatal("InvalidateFrozenSessions did not clear connFrozen on active WS session")
+	}
+
+	// Turn 2 with clean classifier must now pass instead of staying locally frozen!
+	c.answers = fullAnswers(nil)
+	forward, blockErr = s.handleWSTurn(context.Background(), req, state, wsState, websocket.MessageText, []byte(`{"type":"response.create","input":"safe now"}`))
+	if !forward || blockErr != nil {
+		t.Fatalf("turn 2 after live unfreeze was still blocked: forward=%v blockErr=%+v", forward, blockErr)
+	}
+}
+
+func TestPeekWSUpstreamTypeFastMatchesAndFallsBackCleanly(t *testing.T) {
+	// Fast-path skips standard token delta frames cleanly.
+	if typ, matched, decided := peekWSUpstreamTypeFast([]byte(`{"type":"response.output_text.delta","delta":"hello world"}`)); !decided || matched || typ != "" {
+		t.Fatalf("delta frame not fast-skipped: typ=%q matched=%v decided=%v", typ, matched, decided)
+	}
+	// Fast-path recognizes observed upstream events including whitespace/case normalization.
+	if typ, matched, decided := peekWSUpstreamTypeFast([]byte(` { "type" : " Response.Created " , "response":{"id":"r1"}}`)); !decided || !matched || typ != "response.created" {
+		t.Fatalf("observed frame mismatch: typ=%q matched=%v decided=%v", typ, matched, decided)
+	}
+	// Non-first "type" key falls back (decided=false) so observeWSUpstreamFrame still captures it!
+	if _, _, decided := peekWSUpstreamTypeFast([]byte(`{"id":"evt_1","type":"response.created","response":{"id":"r2"}}`)); decided {
+		t.Fatal("non-first type key should fall back to full scanner")
+	}
+	// Verify observeWSUpstreamFrame captures non-first type key via fallback.
+	s, _, _ := makeServer(t, activePolicy(), &testClassifier{})
+	wsState := &wsSessionState{}
+	wsState.lastResponseID.Store("")
+	s.observeWSUpstreamFrame(context.Background(), nil, wsState, websocket.MessageText, []byte(`{"id":"evt_1","type":"response.created","response":{"id":"resp_nonfirst"}}`))
+	if got := wsState.getLastResponseID(); got != "resp_nonfirst" {
+		t.Fatalf("non-first type fallback failed: got %q", got)
+	}
 }

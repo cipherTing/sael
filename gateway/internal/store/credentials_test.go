@@ -186,3 +186,57 @@ func TestSuccessfulRevalidationRestoresCredentialAfterCleanup(t *testing.T) {
 		t.Fatal("stale marker suppressed ciphertext recovery", list, err)
 	}
 }
+
+func TestHydrateCredentialsPreservesReviewAPIMaskedKeyOnMixedPage(t *testing.T) {
+	p, r := redisFixture(t)
+	ctx := context.Background()
+	if err := p.InitCredentials(ctx, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))); err != nil {
+		t.Fatal(err)
+	}
+	s := &RedisStore{PG: p, redis: r}
+	idle := 30 * 24 * time.Hour
+	if err := s.CaptureCredential(ctx, "cred-mixed-1", "https://relay.example", "sk-complete-secret-5678", idle); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	gwEvent := gateway.Event{
+		ID:            "mixed-gw-1",
+		RequestID:     "req-gw-1",
+		Time:          now.Add(-time.Second),
+		Kind:          "hit",
+		RequestSource: "gateway",
+		CredentialID:  "cred-mixed-1",
+		Decision:      policy.Decision{Action: policy.Block},
+	}
+	modEvent := gateway.Event{
+		ID:             "mixed-mod-1",
+		RequestID:      "sael_mod_1",
+		Time:           now,
+		Kind:           "hit",
+		RequestSource:  "review_api",
+		ReviewAPIKeyID: "rak_329",
+		MaskedKey:      "sk-sael-review-329******",
+		Decision:       policy.Decision{Action: policy.Block},
+	}
+	if err := p.WriteEvent(ctx, gwEvent); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteEvent(ctx, modEvent); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := p.Events(ctx, gateway.EventFilter{Since: now.Add(-time.Minute), Limit: 50})
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("mixed page events = %+v err=%v", rows, err)
+	}
+	byID := map[string]gateway.Event{}
+	for _, ev := range rows {
+		byID[ev.ID] = ev
+	}
+	if byID["mixed-gw-1"].MaskedKey != "sk-co******t-5678" {
+		t.Fatalf("gateway masked_key = %q, want sk-co******t-5678", byID["mixed-gw-1"].MaskedKey)
+	}
+	if byID["mixed-mod-1"].MaskedKey != "sk-sael-review-329******" {
+		t.Fatalf("review_api masked_key wiped on mixed page: got %q, want sk-sael-review-329******", byID["mixed-mod-1"].MaskedKey)
+	}
+}

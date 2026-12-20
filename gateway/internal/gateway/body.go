@@ -15,6 +15,7 @@ const (
 	statusClientClosedRequest         = 499
 	defaultBodyReadTimeout            = 30 * time.Second
 	defaultMaxInFlightBodyBytes       = 512 << 20
+	defaultAdminMaxBodyBytes    int64 = 2 << 20
 	bodyStage1Prealloc          int64 = (1 << 20) + 1  // 1 MiB + EOF probe byte
 	bodyStage2Prealloc          int64 = (8 << 20) + 1  // 8 MiB + EOF probe byte
 	bodyStage3MaxPrealloc       int64 = (64 << 20) + 1 // 64 MiB + EOF probe byte
@@ -157,11 +158,33 @@ func (r *releaseOnEOFReader) Close() error {
 }
 
 func (s *Server) limitBody(w http.ResponseWriter, r *http.Request) bool {
-	if r.ContentLength > s.MaxBodyBytes {
+	return limitBodyWith(w, r, s.MaxBodyBytes)
+}
+
+func (s *Server) effectiveAdminMaxBodyBytes() int64 {
+	limit := s.AdminMaxBodyBytes
+	if limit <= 0 {
+		limit = defaultAdminMaxBodyBytes
+	}
+	if s.MaxBodyBytes > 0 && s.MaxBodyBytes < limit {
+		limit = s.MaxBodyBytes
+	}
+	return limit
+}
+
+func (s *Server) limitAdminBody(w http.ResponseWriter, r *http.Request) bool {
+	return limitBodyWith(w, r, s.effectiveAdminMaxBodyBytes())
+}
+
+func limitBodyWith(w http.ResponseWriter, r *http.Request, limit int64) bool {
+	if limit <= 0 {
+		return true
+	}
+	if r.ContentLength > limit {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return true
 }
 

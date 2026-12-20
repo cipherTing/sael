@@ -435,15 +435,48 @@ func TestImageGenerationIsClassifiedAndForwardedUnchanged(t *testing.T) {
 	}
 }
 
-func TestPromptOverConfiguredJevLimitIsWarnedAndForwarded(t *testing.T) {
+func TestPromptOverConfiguredJevLimitIsFoldedAndReviewed(t *testing.T) {
 	p := activePolicy()
 	c := &testClassifier{answers: fullAnswers(nil)}
 	s, store, calls := makeServer(t, p, c)
 	store.jev.MaxInputChars = 3
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, authorizedRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"user","content":"1234567890"}]}`)))
-	if w.Code != 201 || *calls != 1 || c.calls != 0 || len(store.events) != 1 || store.events[0].Kind != "warning" || store.events[0].ErrorKind != "classifier_input_too_long" || store.counts[0].Outcome != "input_too_long" {
+	if w.Code != 201 || *calls != 1 || c.calls != 1 || len(store.events) != 0 || len(store.counts) != 1 || store.counts[0].Outcome != "clean" || !store.counts[0].Folded {
 		t.Fatalf("status=%d upstream=%d classifier=%d events=%+v counts=%+v", w.Code, *calls, c.calls, store.events, store.counts)
+	}
+}
+
+func TestGuardrailsSnapshotAndAdminMaxBodyBytesAndMetricsRoute(t *testing.T) {
+	s, st, _ := makeServer(t, activePolicy(), &testClassifier{})
+	st.adminSessions = map[string]time.Time{s.adminSessionID("tok"): time.Now().Add(time.Hour)}
+
+	// Verify defaults on GuardrailsSnapshot.
+	snap := s.GuardrailsSnapshot()
+	if snap.MaxBodyBytes != 256<<20 || snap.MaxInFlightBodyBytes != 512<<20 || snap.AsyncReviewConcurrency != 1024 ||
+		snap.ReviewAPIMaxConcurrent != 256 || snap.WSReadLimit != defaultWSReadLimit || snap.BodyReadTimeoutMS != 30000 ||
+		snap.HeapAllocBytes <= 0 {
+		t.Fatalf("unexpected GuardrailsSnapshot defaults: %+v", snap)
+	}
+
+	// Verify AdminHandler enforces dedicated 2 MiB AdminMaxBodyBytes (not 256 MiB MaxBodyBytes).
+	if s.AdminMaxBodyBytes != 2<<20 {
+		t.Fatalf("default AdminMaxBodyBytes=%d, want 2 MiB", s.AdminMaxBodyBytes)
+	}
+	oversizedAdmin := strings.Repeat("a", (2<<20)+1024)
+	req := httptest.NewRequest(http.MethodPatch, "/admin/policy", strings.NewReader(`{"block_message":"`+oversizedAdmin+`"}`))
+	req.AddCookie(&http.Cookie{Name: "sael_session", Value: "tok"})
+	w := httptest.NewRecorder()
+	s.AdminHandler().ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("admin body >2 MiB status=%d, want 413", w.Code)
+	}
+
+	// Verify /metrics passes AdminHandler routing gate (reaches s.admin auth check -> 401 instead of 404).
+	wm := httptest.NewRecorder()
+	s.AdminHandler().ServeHTTP(wm, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	if wm.Code == http.StatusNotFound {
+		t.Fatalf("/metrics blocked by AdminHandler path gate: status=%d", wm.Code)
 	}
 }
 

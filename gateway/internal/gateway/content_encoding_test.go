@@ -250,3 +250,59 @@ func TestContentEncodingErrorsAndBombProtection(t *testing.T) {
 		})
 	}
 }
+
+func TestPooledGzipAndZlibReadersReuseCleanlyAcrossConcurrentAndCorruptInputs(t *testing.T) {
+	for _, enc := range []string{"gzip", "deflate"} {
+		t.Run(enc, func(t *testing.T) {
+			plainA := []byte(`{"input":"payload alpha ` + strings.Repeat("a", 2048) + `"}`)
+			plainB := []byte(`{"input":"payload beta ` + strings.Repeat("b", 4096) + `"}`)
+			wireA := compressBytes(t, enc, plainA)
+			wireB := compressBytes(t, enc, plainB)
+
+			// Interleave valid, corrupt, and empty inputs to prove pooled readers never retain stale state.
+			for i := 0; i < 20; i++ {
+				if _, err := readDecodedRequestBody(io.NopCloser(strings.NewReader("corrupt-stream")), enc, 14, 1<<20, nil); err == nil {
+					t.Fatalf("iter %d: corrupt stream unexpectedly succeeded", i)
+				}
+				gotA, err := readDecodedRequestBody(io.NopCloser(bytes.NewReader(wireA)), enc, int64(len(wireA)), 1<<20, nil)
+				if err != nil || !bytes.Equal(gotA, plainA) {
+					t.Fatalf("iter %d A: err=%v len=%d want=%d", i, err, len(gotA), len(plainA))
+				}
+				gotB, err := readDecodedRequestBody(io.NopCloser(bytes.NewReader(wireB)), enc, int64(len(wireB)), 1<<20, nil)
+				if err != nil || !bytes.Equal(gotB, plainB) {
+					t.Fatalf("iter %d B: err=%v len=%d want=%d", i, err, len(gotB), len(plainB))
+				}
+			}
+		})
+	}
+}
+
+func TestReadDecodedRequestBodyCapacityHintRespectsTightBudget(t *testing.T) {
+	// Verify decodedCapacityHint scales typical compressed Content-Length by 4x,
+	// capped by maxBodyBytes, and never triggers false budget errors when actual
+	// decompressed payload fits inside a tight MaxInFlightBodyBytes.
+	if got := decodedCapacityHint(1000, 1<<20, nil); got != 4000 {
+		t.Fatalf("decodedCapacityHint(1000)=%d, want 4000", got)
+	}
+	if got := decodedCapacityHint(500, 1024, nil); got != 1024 {
+		t.Fatalf("decodedCapacityHint clamped to maxBodyBytes=%d, want 1024", got)
+	}
+
+	// Hard-to-compress payload where 4x wire size exceeds MaxInFlightBodyBytes,
+	// yet the actual decompressed payload easily fits within MaxInFlightBodyBytes.
+	s, _, _ := makeServer(t, activePolicy(), &testClassifier{answers: fullAnswers(nil)})
+	plain := []byte(`{"input":"` + strings.Repeat("0123456789abcdef", 16) + `"}`) // 268 bytes
+	wire := compressBytes(t, "gzip", plain)
+	// Choose a tight budget larger than plain+1 but smaller than 4*len(wire) if wire*4 > plain.
+	s.MaxInFlightBodyBytes = int64(len(plain) + 64)
+	res := s.newBodyBudgetReservation()
+	defer res.Release()
+
+	got, err := readDecodedRequestBody(io.NopCloser(bytes.NewReader(wire)), "gzip", int64(len(wire)), 1<<20, res)
+	if err != nil {
+		t.Fatalf("tight budget false rejection: err=%v (plain=%d wire=%d budget=%d)", err, len(plain), len(wire), s.MaxInFlightBodyBytes)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("decompressed mismatch: len=%d want=%d", len(got), len(plain))
+	}
+}

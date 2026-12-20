@@ -56,6 +56,9 @@ func TestReviewAPIPersistenceKeysCountsAndSourceIsolation(t *testing.T) {
 	if err != nil || out.Requests != 4 || out.Allowed != 1 || out.Hits != 2 || out.Blocked != 1 || out.Errors != 1 || out.RPM != 1 || out.P50MS != 25 || out.P95MS != 1000 || len(out.Trend) != 4 {
 		t.Fatalf("overview=%+v error=%v", out, err)
 	}
+	if len(out.Keys) != 2 || out.Keys[0].ID != key.ID || out.Keys[0].Count != 3 || out.Keys[1].ID != "" || out.Keys[1].Count != 1 {
+		t.Fatalf("overview top keys missing id=%+v", out.Keys)
+	}
 	for _, point := range out.Trend {
 		if point.Requests != 1 {
 			t.Fatalf("trend omitted clean requests: %+v", point)
@@ -69,6 +72,8 @@ func TestReviewAPIPersistenceKeysCountsAndSourceIsolation(t *testing.T) {
 		e := gateway.Event{ID: "source-" + source, Time: now, Kind: "hit", RequestSource: source, Protocol: "openai_responses", ClientIP: "192.0.2.1", Decision: policy.Decision{Action: policy.Block, SceneID: source, SceneName: source}}
 		if source == "gateway" {
 			e.RequestSource = ""
+		} else {
+			e.ReviewAPIKeyID = key.ID
 		}
 		if err := p.WriteEvent(ctx, e); err != nil {
 			t.Fatal(err)
@@ -77,6 +82,14 @@ func TestReviewAPIPersistenceKeysCountsAndSourceIsolation(t *testing.T) {
 		if err != nil || len(list) != 1 || list[0].RequestSource != source {
 			t.Fatalf("%s events=%+v %v", source, list, err)
 		}
+	}
+	byKey, err := p.Events(ctx, gateway.EventFilter{Since: now.Add(-time.Minute), RequestSource: "review_api", ReviewAPIKeyID: key.ID})
+	if err != nil || len(byKey) != 1 || byKey[0].ID != "source-review_api" {
+		t.Fatalf("review_api_key_id events=%+v %v", byKey, err)
+	}
+	byOtherKey, err := p.Events(ctx, gateway.EventFilter{Since: now.Add(-time.Minute), RequestSource: "review_api", ReviewAPIKeyID: "rak_other"})
+	if err != nil || len(byOtherKey) != 0 {
+		t.Fatalf("unexpected other-key events=%+v %v", byOtherKey, err)
 	}
 	gw, err := p.Overview(ctx, now.Add(-time.Minute), now.Add(time.Minute))
 	if err != nil || gw.Total != 0 || len(gw.Scenes) != 1 || gw.Scenes[0].Name != "gateway" {

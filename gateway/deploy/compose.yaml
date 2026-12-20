@@ -19,7 +19,7 @@ services:
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
-    command: ["sh", "-c", 'exec redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --appendfsync everysec --maxmemory ${SAEL_REDIS_MAXMEMORY:-256mb} --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
     volumes:
       - redis_data:/data
     healthcheck:

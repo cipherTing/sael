@@ -11,14 +11,19 @@ import (
 )
 
 func (s *Server) recordCount(c Count) {
+	if c.Outcome == "blocked" || c.Outcome == "session_blocked" {
+		s.observeBlockForAlert()
+	}
 	if !c.UserInput {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := s.Store.Increment(ctx, c); err != nil {
+	err := s.Store.Increment(ctx, c)
+	if err != nil {
 		slog.Error("record count failed", "error", err)
 	}
+	s.checkSpoolAlert(err != nil)
 }
 func (s *Server) observeIngress(ctx context.Context, c Count) {
 	if !c.UserInput {
@@ -54,30 +59,29 @@ func (s *Server) reviewWithEvent(parent context.Context, event Event, p policy.P
 	inputLimit := config.inputLimit()
 	inputChars, overLimit := inputCharsOverLimit(event.Text, inputLimit)
 	if overLimit {
-		count.Outcome = "input_too_long"
-		event.Kind, event.ErrorKind = "warning", "classifier_input_too_long"
-		event.InputChars, event.JevInputLimit = inputChars, inputLimit
-		event.Decision = decision
-		if record {
-			limit := 500
-			event.previewChars = &limit
-			s.writeEvent(parent, event)
-		} else {
-			event.TextPreview = preview(event.Text, 500)
-		}
-		return count, decision, event
+		folded := FoldHeadTail(event.Text, inputLimit)
+		event.Text = folded.Text
+		event.TextFolded = folded.Folded
+		event.OmittedChars = folded.OmittedChars
+		event.InputChars = folded.OriginalChars
+		event.JevInputLimit = inputLimit
+		count.Folded = folded.Folded
+	} else if event.InputChars == 0 && inputChars > 0 {
+		event.InputChars = inputChars
 	}
 	keys := []string{}
 	byCondition := map[policy.ConditionKey]string{}
 	cacheAvailable := false
 	if s.ReviewCache != nil && configErr == nil {
+		classifierHash := classifierCacheHash(config)
+		textHash := hashReviewText(event.Text)
 		for _, scene := range p.Scenes {
 			if scene.AppliesTo(event.Protocol) && scene.AppliesToModel(event.Model) {
 				for _, condition := range scene.Conditions {
 					if _, exists := byCondition[condition.Key()]; exists {
 						continue
 					}
-					key := conditionCacheKey(config, condition, event.Text)
+					key := conditionCacheKeyWithHashes(classifierHash, condition, textHash)
 					keys = append(keys, key)
 					byCondition[condition.Key()] = key
 				}
@@ -125,7 +129,6 @@ func (s *Server) reviewWithEvent(parent context.Context, event Event, p policy.P
 			scores, err = s.Classifier.Check(ctx, event.Text)
 		}
 	}
-	count.JevMS = time.Since(started).Milliseconds()
 	var trace []policy.SceneTrace
 	if err == nil {
 		decision, trace, err = policy.EvaluateDetailed(p, scores, event.Protocol, event.Model)
@@ -139,9 +142,11 @@ func (s *Server) reviewWithEvent(parent context.Context, event Event, p policy.P
 		return count, decision, event
 	}
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	elapsedMS := time.Since(started).Milliseconds()
+	s.recordClassifierLatency(elapsedMS)
 	s.markClassifier(err, timedOut)
 	count.ClassifierSample = true
-	count.ClassifierMS = time.Since(started).Milliseconds()
+	count.ClassifierMS = elapsedMS
 	if err == nil && decision.SceneID == "" {
 		event.Scores, event.Decision, event.Trace = scores, decision, trace
 		count.Outcome = "clean"
@@ -209,6 +214,8 @@ func (s *Server) startReview(event Event, p policy.Policy, count Count, blockPla
 	if s.reviewActive >= s.AsyncReviewConcurrency {
 		return false
 	}
+	// Detach from the live *http.Request before handing off to an async goroutine.
+	event.ensureHydrated()
 	s.reviewActive++
 	s.reviewWG.Add(1)
 	go func() {
@@ -218,7 +225,14 @@ func (s *Server) startReview(event Event, p policy.Policy, count Count, blockPla
 		result, decision, _ := s.reviewWithEvent(s.reviewContext, event, p, count, true)
 		s.recordCount(result)
 		if ttl := winningSceneFreezeTTL(p, decision); ttl > 0 {
-			s.rememberSessionBlock(s.reviewContext, blockPlan, ttl)
+			s.rememberSessionBlockWithMeta(s.reviewContext, blockPlan, ttl, sessionBlockMetaContext{
+				SceneID:      decision.SceneID,
+				SceneName:    decision.SceneName,
+				Reason:       decision.Reason,
+				MaskedKey:    event.MaskedKey,
+				SessionID:    event.SessionID,
+				CredentialID: event.CredentialID,
+			})
 		}
 	}()
 	return true

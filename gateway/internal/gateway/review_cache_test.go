@@ -276,6 +276,64 @@ func TestConditionCacheHashIgnoresDisposition(t *testing.T) {
 	}
 }
 
+func TestConditionCacheKeyIgnoresOperationalConfigAndNormalizesBaseURL(t *testing.T) {
+	cond := policy.Condition{Question: "cyber_abuse", Threshold: 0.7}
+	base := JevConfig{
+		BaseURL:       "https://jev.example/v1",
+		Model:         "jev-latest",
+		APIKey:        "sk-key-old",
+		TimeoutMS:     3000,
+		MaxInputChars: 5000,
+		UpdatedAt:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	orig := conditionCacheKey(base, cond, "same prompt")
+
+	// Operational metadata changes MUST NOT invalidate cached verdicts.
+	for name, mutated := range map[string]JevConfig{
+		"updated_at": {
+			BaseURL: base.BaseURL, Model: base.Model, APIKey: base.APIKey,
+			TimeoutMS: base.TimeoutMS, MaxInputChars: base.MaxInputChars,
+			UpdatedAt: time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC),
+		},
+		"timeout_ms": {
+			BaseURL: base.BaseURL, Model: base.Model, APIKey: base.APIKey,
+			TimeoutMS: 9000, MaxInputChars: base.MaxInputChars, UpdatedAt: base.UpdatedAt,
+		},
+		"max_input_chars": {
+			BaseURL: base.BaseURL, Model: base.Model, APIKey: base.APIKey,
+			TimeoutMS: base.TimeoutMS, MaxInputChars: 12000, UpdatedAt: base.UpdatedAt,
+		},
+		"api_key_rotated": {
+			BaseURL: base.BaseURL, Model: base.Model, APIKey: "sk-key-new-rotated",
+			TimeoutMS: base.TimeoutMS, MaxInputChars: base.MaxInputChars, UpdatedAt: base.UpdatedAt,
+		},
+		"trailing_slash_base_url": {
+			BaseURL: " https://jev.example/v1/ ", Model: " jev-latest ", APIKey: "sk-key-other",
+			TimeoutMS: 1000, MaxInputChars: 9999,
+		},
+	} {
+		t.Run("same_"+name, func(t *testing.T) {
+			if got := conditionCacheKey(mutated, cond, "same prompt"); got != orig {
+				t.Fatalf("%s invalidated cache key: got %s, want %s", name, got, orig)
+			}
+		})
+	}
+
+	// Semantic classifier/condition identity changes MUST change the cache key.
+	if conditionCacheKey(JevConfig{BaseURL: "https://other.example/v1", Model: base.Model}, cond, "same prompt") == orig {
+		t.Fatal("different BaseURL collided on cache key")
+	}
+	if conditionCacheKey(JevConfig{BaseURL: base.BaseURL, Model: "jev-v2"}, cond, "same prompt") == orig {
+		t.Fatal("different Model collided on cache key")
+	}
+	if conditionCacheKey(base, policy.Condition{Question: "illicit", Threshold: 0.7}, "same prompt") == orig {
+		t.Fatal("different Question collided on cache key")
+	}
+	if got := conditionCacheKeyWithHashes(classifierCacheHash(base), cond, hashReviewText("same prompt")); got != orig {
+		t.Fatalf("precomputed hash key mismatch: got %s, want %s", got, orig)
+	}
+}
+
 type waitingReviewCache struct {
 	memoryReviewCache
 	entered, release chan struct{}

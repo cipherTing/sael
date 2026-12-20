@@ -14,7 +14,7 @@ type JevConfig struct {
 	APIKey        string    `json:"api_key"`
 	TimeoutMS     int       `json:"timeout_ms"`
 	MaxInputChars int       `json:"max_input_chars"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	UpdatedAt     time.Time `json:"updated_at,omitzero"`
 }
 
 func (c JevConfig) timeout() time.Duration {
@@ -48,6 +48,6 @@ func (c JevConfig) public() any {
 		APIKeySet     bool      `json:"api_key_set"`
 		TimeoutMS     int       `json:"timeout_ms"`
 		MaxInputChars int       `json:"max_input_chars"`
-		UpdatedAt     time.Time `json:"updated_at"`
+		UpdatedAt     time.Time `json:"updated_at,omitzero"`
 	}{c.BaseURL, c.Model, c.APIKey != "", int(c.timeout().Milliseconds()), c.inputLimit(), c.UpdatedAt}
 }

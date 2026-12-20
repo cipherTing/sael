@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"compress/gzip"
 	"compress/zlib"
 	"errors"
@@ -19,6 +20,96 @@ var (
 	errUnsupportedContentEncoding = errors.New("unsupported content encoding")
 	errInvalidCompressedBody      = errors.New("invalid compressed request body")
 )
+
+var (
+	gzipReaderPool  sync.Pool
+	zlibReaderPool  sync.Pool
+	emptyGzipStream = func() []byte {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		_ = w.Close()
+		return b.Bytes()
+	}()
+	emptyZlibStream = func() []byte {
+		var b bytes.Buffer
+		w := zlib.NewWriter(&b)
+		_ = w.Close()
+		return b.Bytes()
+	}()
+)
+
+func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if v := gzipReaderPool.Get(); v != nil {
+		zr := v.(*gzip.Reader)
+		if err := zr.Reset(r); err != nil {
+			// Discard on reset error so zr cannot retain a reference to r.
+			return nil, err
+		}
+		return zr, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseGzipReader(zr *gzip.Reader) {
+	if zr == nil {
+		return
+	}
+	_ = zr.Close()
+	if zr.Reset(bytes.NewReader(emptyGzipStream)) == nil {
+		gzipReaderPool.Put(zr)
+	}
+}
+
+func acquireZlibReader(r io.Reader) (io.ReadCloser, error) {
+	if v := zlibReaderPool.Get(); v != nil {
+		zr := v.(io.ReadCloser)
+		if err := zr.(zlib.Resetter).Reset(r, nil); err != nil {
+			return nil, err
+		}
+		return zr, nil
+	}
+	return zlib.NewReader(r)
+}
+
+func releaseZlibReader(zr io.ReadCloser) {
+	if zr == nil {
+		return
+	}
+	_ = zr.Close()
+	if resetter, ok := zr.(zlib.Resetter); ok && resetter.Reset(bytes.NewReader(emptyZlibStream), nil) == nil {
+		zlibReaderPool.Put(zr)
+	}
+}
+
+// decodedCapacityHint estimates the decompressed size of a compressed request
+// body (~4x typical JSON compression ratio), clamped safely to maxBodyBytes and
+// any tight in-flight body memory budget so heuristic sizing never triggers a
+// false budget rejection when the actual decompressed payload fits.
+func decodedCapacityHint(contentLength, maxBodyBytes int64, budget *bodyBudgetReservation) int64 {
+	if contentLength <= 0 {
+		return contentLength
+	}
+	var hint int64
+	if maxBodyBytes > 0 && contentLength > maxBodyBytes/4 {
+		hint = maxBodyBytes
+	} else if contentLength > (1<<62)/4 {
+		hint = bodyStage3MaxPrealloc
+	} else {
+		hint = contentLength * 4
+	}
+	if budget != nil {
+		if rem := budget.remaining(); rem >= 0 {
+			// Leave room for the +1 EOF probe byte added by readRequestBodyWithBudget.
+			if rem <= 1 {
+				return 0
+			}
+			if hint > rem-1 {
+				hint = rem - 1
+			}
+		}
+	}
+	return hint
+}
 
 var zstdDecoderPool = sync.Pool{
 	New: func() any {
@@ -110,19 +201,19 @@ func readDecodedRequestBody(raw io.ReadCloser, encoding string, contentLength, m
 	)
 	switch encoding {
 	case "gzip":
-		zr, err := gzip.NewReader(tracker)
+		zr, err := acquireGzipReader(tracker)
 		if err != nil {
 			return nil, classifyDecompressErr(tracker.Err(), err)
 		}
-		defer func() { _ = zr.Close() }()
+		defer releaseGzipReader(zr)
 		dec = zr
 		closeCheck = zr.Close
 	case "deflate":
-		zr, err := zlib.NewReader(tracker)
+		zr, err := acquireZlibReader(tracker)
 		if err != nil {
 			return nil, classifyDecompressErr(tracker.Err(), err)
 		}
-		defer func() { _ = zr.Close() }()
+		defer releaseZlibReader(zr)
 		dec = zr
 		closeCheck = zr.Close
 	case "zstd":
@@ -140,7 +231,7 @@ func readDecodedRequestBody(raw io.ReadCloser, encoding string, contentLength, m
 	if maxBodyBytes > 0 {
 		src = io.LimitReader(dec, maxBodyBytes+1)
 	}
-	buf, err := readRequestBodyWithBudget(src, contentLength, maxBodyBytes, budget)
+	buf, err := readRequestBodyWithBudget(src, decodedCapacityHint(contentLength, maxBodyBytes, budget), maxBodyBytes, budget)
 	if err != nil {
 		return nil, classifyDecompressErr(tracker.Err(), err)
 	}

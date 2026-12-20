@@ -123,7 +123,7 @@ func TestAdminShowsSavedUpstreamOriginWithoutCredentials(t *testing.T) {
 
 func TestAdminAPIRequiresSession(t *testing.T) {
 	s, _, _ := makeServer(t, activePolicy(), &testClassifier{})
-	for _, path := range []string{"/admin/policy", "/admin/upstream", "/admin/overview", "/admin/events"} {
+	for _, path := range []string{"/admin/policy", "/admin/upstream", "/admin/analytics", "/admin/events", "/admin/session-blocks", "/admin/audit-logs", "/admin/sessions", "/admin/alerts/config"} {
 		w := httptest.NewRecorder()
 		s.AdminHandler().ServeHTTP(w, authorizedRequest("GET", path, http.NoBody))
 		if w.Code != 401 {
@@ -137,13 +137,28 @@ func TestAdminAPIRequiresSession(t *testing.T) {
 	}
 }
 
-func TestAdminOverviewAcceptsExplicitDateRange(t *testing.T) {
-	s, store, _ := makeServer(t, activePolicy(), &testClassifier{})
-	w := adminRequest(t, s, http.MethodGet, "/admin/overview?start=2026-09-23T00:00:00%2B08:00&end=2026-09-24T00:00:00%2B08:00", "")
+func TestAdminOverviewEndpointIsRemoved(t *testing.T) {
+	s, _, _ := makeServer(t, activePolicy(), &testClassifier{})
+	w := adminRequest(t, s, http.MethodGet, "/admin/overview", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("dead /admin/overview returned %d, want 404", w.Code)
+	}
+}
+
+func TestAdminAnalyticsAcceptsExplicitDateRange(t *testing.T) {
+	s, _, _ := makeServer(t, activePolicy(), &testClassifier{})
+	w := adminRequest(t, s, http.MethodGet, "/admin/analytics?start=2026-09-23T00:00:00%2B08:00&end=2026-09-24T00:00:00%2B08:00", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
 	start, _ := time.Parse(time.RFC3339, "2026-09-23T00:00:00+08:00")
 	end, _ := time.Parse(time.RFC3339, "2026-09-24T00:00:00+08:00")
-	if w.Code != 200 || !store.overviewSince.Equal(start) || !store.overviewUntil.Equal(end) {
-		t.Fatalf("status=%d since=%s until=%s", w.Code, store.overviewSince, store.overviewUntil)
+	var got Analytics
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Since.Equal(start) || !got.Until.Equal(end) {
+		t.Fatalf("since=%s until=%s, want %s..%s", got.Since, got.Until, start, end)
 	}
 }
 

@@ -191,8 +191,9 @@ type CredentialLister interface {
 	TrustedCredentials(context.Context, time.Duration, TrustedCredentialFilter) (TrustedCredentials, error)
 }
 
-// TrustedCredentialFilter selects a page of active credentials by key prefix and note.
+// TrustedCredentialFilter selects a page of active credentials by exact credential ID, key prefix, and note.
 type TrustedCredentialFilter struct {
+	CredentialID    string
 	KeyPrefix, Note string
 	Offset, Limit   int
 }

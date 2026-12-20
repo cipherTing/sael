@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cipherTing/sael/gateway/internal/policy"
 )
@@ -334,45 +335,107 @@ func TestBlockResponseUsesSavedMessageTemplateAndDefault(t *testing.T) {
 	}
 }
 
-func TestDefaultJevGuardSkipsVeryLongPromptWithoutClassifierFailure(t *testing.T) {
+func TestDefaultJevGuardFoldsVeryLongPromptAndReviewsHeadTail(t *testing.T) {
 	c := &testClassifier{answers: fullAnswers(nil)}
 	s, store, upstream := makeServer(t, activePolicy(), c)
-	raw, _ := json.Marshal(map[string]string{"input": strings.Repeat("字", 5001)})
+	text := strings.Repeat("头", 3000) + strings.Repeat("尾", 3000)
+	raw, _ := json.Marshal(map[string]string{"input": text})
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, authorizedRequest("POST", "/v1/responses", strings.NewReader(string(raw))))
-	if w.Code != 201 || *upstream != 1 || c.calls != 0 {
-		t.Fatalf("oversized input was sent to Jev: calls=%d status=%d", c.calls, w.Code)
+	if w.Code != 201 || *upstream != 1 || c.calls != 1 {
+		t.Fatalf("oversized clean input was not folded and reviewed: calls=%d status=%d upstream=%d", c.calls, w.Code, *upstream)
 	}
-	if len(store.events) != 1 || store.events[0].Kind != "warning" || store.events[0].Decision.Action != policy.Allow {
-		t.Fatalf("missing warning or wrong action: %+v", store.events)
+	if utf8.RuneCountInString(c.text) > DefaultJevInputChars {
+		t.Fatalf("classifier received %d runes > limit %d", utf8.RuneCountInString(c.text), DefaultJevInputChars)
 	}
-	if store.counts[0].ClassifierSample || store.counts[0].ErrorKind != "" {
-		t.Fatal("skipped request polluted Jev health")
+	if !strings.Contains(c.text, "中间已省略") {
+		t.Fatalf("classifier text missing fold marker: %q", c.text[:min(len(c.text), 120)])
+	}
+	if len(store.events) != 0 {
+		t.Fatalf("clean folded request must not write warning/hit event: %+v", store.events)
+	}
+	if len(store.counts) != 1 || store.counts[0].Outcome != "clean" || !store.counts[0].Folded || !store.counts[0].ClassifierSample || store.counts[0].JevMS != 0 {
+		t.Fatalf("unexpected folded clean count: %+v", store.counts)
 	}
 }
 
-func TestJevGuardUsesConfiguredCharacterLimitWithoutTokenPrediction(t *testing.T) {
-	c := &testClassifier{answers: fullAnswers(nil)}
+func TestJevGuardFoldsOverConfiguredLimitBlocksHitsAndUsesCache(t *testing.T) {
+	c := &testClassifier{answers: fullAnswers(map[string]float64{"cyber_abuse": 0.9})}
+	s, store, upstream := makeServer(t, activePolicy(), c)
+	s.ReviewCache = &memoryReviewCache{values: map[string]bool{}}
+	store.jev = JevConfig{BaseURL: "https://example.test", Model: "jev", APIKey: "secret", MaxInputChars: 120}
+
+	longText := "HEAD_CONTEXT " + strings.Repeat("padding ", 60) + " TAIL_ATTACK"
+	origChars := utf8.RuneCountInString(longText)
+	raw, _ := json.Marshal(map[string]string{"input": longText})
+
+	// First request: folded -> reviewed -> blocked -> cached.
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, authorizedRequest("POST", "/v1/responses", strings.NewReader(string(raw))))
+	if w.Code != http.StatusForbidden || *upstream != 0 || c.calls != 1 {
+		t.Fatalf("over-limit hit was not blocked: status=%d upstream=%d calls=%d", w.Code, *upstream, c.calls)
+	}
+	if utf8.RuneCountInString(c.text) > 120 || !strings.HasPrefix(c.text, "HEAD_CONTEXT") || !strings.HasSuffix(c.text, "TAIL_ATTACK") {
+		t.Fatalf("unexpected folded classifier text (runes=%d): %q", utf8.RuneCountInString(c.text), c.text)
+	}
+	if len(store.events) != 1 {
+		t.Fatalf("expected 1 hit event, got %d", len(store.events))
+	}
+	ev := store.events[0]
+	if ev.Kind != "hit" || !ev.TextFolded || ev.OmittedChars <= 0 || ev.InputChars != origChars || ev.JevInputLimit != 120 || ev.Transport != "http" {
+		t.Fatalf("unexpected folded event metadata: %+v", ev)
+	}
+	if utf8.RuneCountInString(ev.Text) > 120 {
+		t.Fatalf("stored hit text was not folded: %d runes", utf8.RuneCountInString(ev.Text))
+	}
+	if len(store.counts) != 1 || store.counts[0].Outcome != "blocked" || !store.counts[0].Folded || store.counts[0].JevMS != 0 {
+		t.Fatalf("unexpected folded count: %+v", store.counts)
+	}
+
+	// Second identical request: folded -> cache hit -> blocked without calling classifier again!
+	w2 := httptest.NewRecorder()
+	s.ServeHTTP(w2, authorizedRequest("POST", "/v1/responses", strings.NewReader(string(raw))))
+	if w2.Code != http.StatusForbidden || c.calls != 1 || len(store.events) != 2 || store.events[1].ReviewSource != "cache" || !store.events[1].TextFolded {
+		t.Fatalf("second over-limit request missed folded cache: status=%d calls=%d events=%+v", w2.Code, c.calls, store.events)
+	}
+}
+
+func TestHugeExemptAndSampledEventsAreFoldedForStorageWhileNormalHitsStayIntact(t *testing.T) {
+	c := &testClassifier{answers: fullAnswers(map[string]float64{"cyber_abuse": 0.9})}
 	s, store, _ := makeServer(t, activePolicy(), c)
-	store.jev = JevConfig{BaseURL: "https://example.test", Model: "jev", APIKey: "secret", MaxInputChars: 5}
-	for _, text := range []string{"你好世界啊", "你好世界啊!"} {
-		c.calls = 0
-		store.events = nil
-		raw, _ := json.Marshal(map[string]string{"input": text})
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, authorizedRequest("POST", "/v1/responses", strings.NewReader(string(raw))))
-		if text == "你好世界啊" && c.calls != 1 {
-			t.Fatalf("text at character limit was skipped: calls=%d", c.calls)
-		}
-		if text == "你好世界啊!" && c.calls != 0 {
-			t.Fatalf("text over character limit reached Jev: calls=%d", c.calls)
-		}
-		if text == "你好世界啊!" {
-			raw, _ := json.Marshal(store.events[0])
-			if !strings.Contains(string(raw), `"input_chars":6`) || store.events[0].JevInputLimit != 5 {
-				t.Fatalf("warning lost character count: %s", raw)
-			}
-		}
+	store.jev = JevConfig{BaseURL: "https://example.test", Model: "jev", APIKey: "secret", MaxInputChars: 5000}
+
+	// Exempt key with huge 15,000-rune prompt must be capped at max(5000, 10000) = 10000 runes.
+	hugeText := "EXEMPT_HEAD " + strings.Repeat("中", 15000) + " EXEMPT_TAIL"
+	raw, _ := json.Marshal(map[string]string{"input": hugeText})
+	req := authorizedRequest(http.MethodPost, "/v1/responses", bytes.NewReader(raw))
+	store.sampleRates = map[string]int{credentialFingerprint(req, store.upstream.BaseURL): 0}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated || len(store.events) != 1 {
+		t.Fatalf("exempt huge request failed: status=%d events=%d", w.Code, len(store.events))
+	}
+	ev := store.events[0]
+	if ev.Kind != "exempt" || !ev.TextFolded || ev.OmittedChars <= 0 || ev.InputChars != utf8.RuneCountInString(hugeText) {
+		t.Fatalf("huge exempt event was not folded for storage: %+v", ev)
+	}
+	if utf8.RuneCountInString(ev.Text) > 10000 {
+		t.Fatalf("huge exempt stored text exceeded 10000 runes: %d", utf8.RuneCountInString(ev.Text))
+	}
+
+	// Normal-length hit (e.g. 4000 runes <= 5000) must remain 100% untouched.
+	normalText := strings.Repeat("正常内容", 1000) // 4000 runes
+	rawNormal, _ := json.Marshal(map[string]string{"input": normalText})
+	reqNormal := authorizedRequest(http.MethodPost, "/v1/responses", bytes.NewReader(rawNormal))
+	reqNormal.Header.Set("Authorization", "Bearer reviewed-key")
+	w2 := httptest.NewRecorder()
+	s.ServeHTTP(w2, reqNormal)
+	if w2.Code != http.StatusForbidden || len(store.events) != 2 {
+		t.Fatalf("normal hit failed: status=%d events=%d", w2.Code, len(store.events))
+	}
+	hitEv := store.events[1]
+	if hitEv.TextFolded || hitEv.OmittedChars != 0 || hitEv.Text != normalText || hitEv.Transport != "http" {
+		t.Fatalf("normal hit was unexpectedly altered: folded=%v omitted=%d len=%d transport=%q", hitEv.TextFolded, hitEv.OmittedChars, len(hitEv.Text), hitEv.Transport)
 	}
 }
 
@@ -394,10 +457,13 @@ func TestDraftTextTestUsesProductionInputGuard(t *testing.T) {
 	c := &testClassifier{answers: fullAnswers(nil)}
 	s, store, _ := makeServer(t, activePolicy(), c)
 	store.jev = JevConfig{BaseURL: "https://example.test", Model: "jev", APIKey: "secret", MaxInputChars: 3}
-	for _, path := range []string{"/admin/jev/test", "/admin/policy/test"} {
+	for i, path := range []string{"/admin/jev/test", "/admin/policy/test"} {
 		w := adminRequest(t, s, "POST", path, "{\"text\":\"a b c d e f g\"}")
-		if w.Code != 200 || !strings.Contains(w.Body.String(), "\"skipped\":true") || c.calls != 0 {
-			t.Fatalf("draft guard bypassed: %s %d %s", path, w.Code, w.Body.String())
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "\"folded\":true") || c.calls != i+1 {
+			t.Fatalf("draft guard did not fold and review: %s %d calls=%d body=%s", path, w.Code, c.calls, w.Body.String())
+		}
+		if utf8.RuneCountInString(c.text) > 3 {
+			t.Fatalf("folded draft text exceeded max_input_chars=3: %q", c.text)
 		}
 	}
 	if len(store.events) != 0 || len(store.counts) != 0 {
@@ -493,22 +559,26 @@ func TestFrozenSessionRespectsSceneScopeAndDoesNotRenewOnRetry(t *testing.T) {
 	}
 }
 
-func TestJevInputAtLimitIsReviewedAndOverLimitIsSkipped(t *testing.T) {
+func TestJevInputAtLimitIsReviewedAndOverLimitIsFoldedAndReviewed(t *testing.T) {
 	c := &testClassifier{answers: fullAnswers(nil)}
 	s, store, _ := makeServer(t, activePolicy(), c)
 	store.jev.MaxInputChars = 3
 	for _, tc := range []struct {
-		text      string
-		wantCalls int
-		outcome   string
+		text       string
+		wantCalls  int
+		wantFolded bool
 	}{
-		{"a b", 1, "clean"}, {"a b!", 1, "input_too_long"},
+		{"a b", 1, false}, {"a b!", 2, true},
 	} {
 		raw, _ := json.Marshal(map[string]string{"input": tc.text})
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, authorizedRequest("POST", "/v1/responses", bytes.NewReader(raw)))
-		if w.Code != 201 || c.calls != tc.wantCalls || store.counts[len(store.counts)-1].Outcome != tc.outcome {
-			t.Fatalf("wrong limit boundary for %q", tc.text)
+		cnt := store.counts[len(store.counts)-1]
+		if w.Code != 201 || c.calls != tc.wantCalls || cnt.Outcome != "clean" || cnt.Folded != tc.wantFolded {
+			t.Fatalf("wrong limit boundary for %q: code=%d calls=%d count=%+v", tc.text, w.Code, c.calls, cnt)
+		}
+		if utf8.RuneCountInString(c.text) > 3 {
+			t.Fatalf("classifier received >3 runes for %q: %q", tc.text, c.text)
 		}
 	}
 }

@@ -15,6 +15,12 @@ import (
 	"github.com/cipherTing/sael/gateway/internal/gateway"
 )
 
+const (
+	reviewCacheChangedMsg   = "review_cache"
+	reviewCacheKeyPattern   = "sael:review:*"
+	reviewCacheRetryBackoff = 30 * time.Second
+)
+
 // ReviewCache stores disposable condition predicates in a separate Redis instance.
 type ReviewCache struct {
 	primary *redis.Client
@@ -27,7 +33,8 @@ type ReviewCache struct {
 	done    chan struct{}
 }
 
-// OpenReviewCache loads saved capacity and starts configuration synchronization.
+// OpenReviewCache loads saved capacity, applies it once on startup, and listens
+// for config-change Pub/Sub notifications (avoiding 5s INFO/CONFIG SET polling).
 func OpenReviewCache(ctx context.Context, p *PG, endpoint, primaryEndpoint string) (*ReviewCache, error) {
 	opt, err := redis.ParseURL(endpoint)
 	if err != nil {
@@ -59,40 +66,63 @@ func OpenReviewCache(ctx context.Context, p *PG, endpoint, primaryEndpoint strin
 	}
 	work, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
-	go func() {
-		defer close(c.done)
-		tick := time.NewTicker(5 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-work.Done():
-				return
-			case <-tick.C:
-			}
-			c.mu.Lock()
-			ctx, cancel := context.WithTimeout(work, time.Second)
-			cfg, err := c.load(ctx)
-			if err == nil {
-				c.config.Store(&cfg)
-				err = c.apply(ctx, cfg)
-			}
-			cancel()
-			c.mu.Unlock()
-			if err != nil {
-				c.ready.Store(false)
-			}
-		}
-	}()
+	go c.watch(work)
 	return c, nil
+}
+
+// watch reacts immediately to review_cache config updates via Pub/Sub and only
+// polls on a 30s interval when recovering from an unavailable state.
+func (c *ReviewCache) watch(work context.Context) {
+	defer close(c.done)
+	sub := c.primary.Subscribe(work, configChannel)
+	defer func() { _ = sub.Close() }()
+	tick := time.NewTicker(reviewCacheRetryBackoff)
+	defer tick.Stop()
+	for {
+		select {
+		case <-work.Done():
+			return
+		case msg, ok := <-sub.Channel():
+			if !ok {
+				return
+			}
+			if msg == nil || msg.Payload != reviewCacheChangedMsg {
+				continue
+			}
+			c.reloadAndApply(work)
+		case <-tick.C:
+			if c.ready.Load() {
+				continue
+			}
+			c.reloadAndApply(work)
+		}
+	}
+}
+
+func (c *ReviewCache) reloadAndApply(work context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(work, time.Second)
+	defer cancel()
+	cfg, err := c.load(ctx)
+	if err == nil {
+		c.config.Store(&cfg)
+		err = c.apply(ctx, cfg)
+	}
+	if err != nil {
+		c.ready.Store(false)
+	}
 }
 
 // Close stops synchronization and releases both Redis clients.
 func (c *ReviewCache) Close() { c.cancel(); <-c.done; _ = c.client.Close(); _ = c.primary.Close() }
+
 func (c *ReviewCache) load(ctx context.Context) (gateway.ReviewCacheConfig, error) {
 	var v gateway.ReviewCacheConfig
 	err := c.pg.pool.QueryRow(ctx, "SELECT ttl_days,max_bytes FROM gateway_review_cache WHERE id=1").Scan(&v.TTLDays, &v.MaxBytes)
 	return v, err
 }
+
 func (c *ReviewCache) apply(ctx context.Context, v gateway.ReviewCacheConfig) error {
 	applied := false
 	defer func() { c.ready.Store(applied) }()
@@ -153,7 +183,61 @@ func (c *ReviewCache) Configure(ctx context.Context, v gateway.ReviewCacheConfig
 		return err
 	}
 	c.config.Store(&v)
+	if c.primary != nil {
+		_ = c.primary.Publish(ctx, configChannel, reviewCacheChangedMsg).Err()
+	}
 	return nil
+}
+
+// PurgeReviewCache deletes all cached review verdict keys via non-blocking SCAN + UNLINK.
+func (c *ReviewCache) PurgeReviewCache(ctx context.Context) (int64, error) {
+	if c == nil || c.client == nil || !c.ready.Load() {
+		return 0, errors.New("review cache unavailable")
+	}
+	var cursor uint64
+	var purged int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return purged, err
+		}
+		keys, next, err := c.client.Scan(ctx, cursor, reviewCacheKeyPattern, 500).Result()
+		if err != nil {
+			return purged, err
+		}
+		if len(keys) > 0 {
+			n, err := c.client.Unlink(ctx, keys...).Result()
+			if err != nil {
+				return purged, err
+			}
+			purged += n
+		}
+		cursor = next
+		if cursor == 0 {
+			return purged, nil
+		}
+	}
+}
+
+// Health returns review-cache Redis latency, key count, and memory metrics.
+func (c *ReviewCache) Health(ctx context.Context) (latency time.Duration, keys int64, usedBytes int64, maxBytes int64, err error) {
+	if c == nil || c.client == nil {
+		return 0, 0, 0, 0, errors.New("review cache unavailable")
+	}
+	start := time.Now()
+	if err = c.client.Ping(ctx).Err(); err != nil {
+		return time.Since(start), 0, 0, 0, err
+	}
+	latency = time.Since(start)
+	if !c.ready.Load() {
+		return latency, 0, 0, 0, errors.New("review cache unavailable")
+	}
+	info, err := c.client.Info(ctx, "memory").Result()
+	if err != nil {
+		return latency, 0, 0, 0, err
+	}
+	usedBytes, maxBytes = parseRedisMemoryInfo(info)
+	keys, err = c.client.DBSize(ctx).Result()
+	return latency, keys, usedBytes, maxBytes, err
 }
 
 // Lookup returns available verdicts without extending their expiry.
@@ -222,19 +306,7 @@ func (c *ReviewCache) Status(ctx context.Context) (gateway.ReviewCacheStatus, er
 	info, err := c.client.Info(ctx, "memory").Result()
 	if err == nil {
 		out.Available = c.ready.Load()
-		for _, line := range strings.Split(info, "\r\n") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			v, _ := strconv.ParseInt(parts[1], 10, 64)
-			if parts[0] == "used_memory" {
-				out.UsedBytes = v
-			}
-			if parts[0] == "maxmemory" {
-				out.EffectiveMaxBytes = v
-			}
-		}
+		out.UsedBytes, out.EffectiveMaxBytes = parseRedisMemoryInfo(info)
 		out.Entries = c.client.DBSize(ctx).Val()
 	}
 	err = c.pg.pool.QueryRow(ctx, `SELECT coalesce(sum(count) FILTER(WHERE metric='cache_lookup'),0),coalesce(sum(count) FILTER(WHERE metric='cache_hit'),0) FROM gateway_measurements_minute WHERE metric IN ('cache_lookup','cache_hit')`).Scan(&out.Lookups, &out.Hits)

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cipherTing/sael/gateway/internal/policy"
+	"github.com/cipherTing/sael/gateway/internal/privacy"
 	"github.com/cipherTing/sael/gateway/internal/protocol"
 )
 
@@ -27,6 +29,10 @@ type jevConfigInput struct {
 }
 
 func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/metrics" {
+		s.serveMetrics(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/login" && r.Method == http.MethodPost {
 		s.login(w, r)
 		return
@@ -51,6 +57,9 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	if s.adminFeatures(w, r) {
 		return
 	}
+	if s.adminOps(w, r) {
+		return
+	}
 	switch {
 	case r.URL.Path == "/admin/version" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		writeJSON(w, s.Updates.Check(r.Context(), r.Method == http.MethodPost))
@@ -71,6 +80,14 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "统计数据暂不可用", http.StatusServiceUnavailable)
 			return
 		}
+		if result.Realtime == nil {
+			if rtStore, ok := s.Store.(RealtimeRPMStore); ok {
+				if rt, rtErr := rtStore.RealtimeRPM(r.Context(), f.Endpoint, f.Model); rtErr == nil && (rt.RPM1m > 0 || rt.RPM5m > 0 || rt.RPM15m > 0 || rt.PeakRPM > 0) {
+					result.Realtime = &rt
+				}
+			}
+		}
+		enrichAnalytics(&result)
 		writeJSON(w, result)
 	case r.URL.Path == "/admin/upstream" && r.Method == http.MethodGet:
 		config, err := s.Store.Upstream(r.Context())
@@ -92,11 +109,13 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		previous, _ := s.Store.Upstream(r.Context())
 		saved, err := s.Store.UpdateUpstream(r.Context(), input)
 		if err != nil {
 			http.Error(w, "上游配置保存失败", http.StatusServiceUnavailable)
 			return
 		}
+		s.recordAdminAudit(r, "upstream.update", "upstream", "default", fmt.Sprintf("更新上游地址为 %s", saved.BaseURL), previous.public(), saved.public())
 		writeJSON(w, saved.public())
 	case r.URL.Path == "/admin/jev" && r.Method == http.MethodGet:
 		settings, err := s.Store.Jev(r.Context())
@@ -127,6 +146,12 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			input.MaxInputChars = *raw.MaxInputChars
 		}
 		if input.APIKey == "" {
+			savedBase := strings.TrimRight(strings.TrimSpace(previous.BaseURL), "/")
+			nextBase := strings.TrimRight(input.BaseURL, "/")
+			if savedBase != "" && previous.APIKey != "" && nextBase != savedBase {
+				http.Error(w, "修改分类器地址时必须显式提供 API Key", http.StatusBadRequest)
+				return
+			}
 			input.APIKey = previous.APIKey
 		}
 		if input.TimeoutMS == 0 {
@@ -141,6 +166,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Jev 配置保存失败", http.StatusServiceUnavailable)
 			return
 		}
+		s.recordAdminAudit(r, "jev.update", "jev", "default", fmt.Sprintf("更新分类器配置（模型：%s）", saved.Model), previous.public(), saved.public())
 		writeJSON(w, saved.public())
 	case (r.URL.Path == "/admin/jev/test" || r.URL.Path == "/admin/policy/test") && r.Method == http.MethodPost:
 		s.testPolicy(w, r)
@@ -150,12 +176,18 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "policy unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, struct {
-			policy.Policy
-			Questions []policy.Question `json:"questions"`
-		}{p, policy.Questions})
+		updatedAt := s.currentPolicyUpdatedAt(r.Context(), p)
+		payload, err := policyPayloadWithMeta(p, updatedAt, policy.Questions)
+		if err != nil {
+			writeJSON(w, struct {
+				policy.Policy
+				Questions []policy.Question `json:"questions"`
+			}{p, policy.Questions})
+			return
+		}
+		writeJSON(w, payload)
 	case r.URL.Path == "/admin/policy" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
-		update, decodeErr := s.policyInput(r)
+		update, expectedUpdatedAt, decodeErr := s.policyInput(r)
 		if decodeErr != nil {
 			writeDecodeError(w, r, decodeErr, decodeErr.Error())
 			return
@@ -181,59 +213,76 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		updated, err := s.Store.UpdatePolicy(r.Context(), update, "admin")
+
+		writeConflict := func() {
+			latest, latestErr := s.Store.Policy(r.Context())
+			if latestErr != nil {
+				latest = current
+			}
+			latestAt := s.currentPolicyUpdatedAt(r.Context(), latest)
+			latestPayload, _ := policyPayloadWithMeta(latest, latestAt, nil)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "conflict",
+				"message": "策略已被其他管理员更新，请刷新后重试",
+				"latest":  latestPayload,
+			})
+		}
+
+		var updated policy.Policy
+		var savedAt time.Time
+		if optStore, ok := s.Store.(PolicyOptimisticStore); ok {
+			updated, savedAt, err = optStore.UpdatePolicyWithLock(r.Context(), update, "admin", expectedUpdatedAt)
+			if errors.Is(err, ErrConflict) {
+				writeConflict()
+				return
+			}
+		} else {
+			if expectedUpdatedAt != nil {
+				currentAt := s.currentPolicyUpdatedAt(r.Context(), current)
+				if !currentAt.IsZero() && !timestampsMatch(currentAt, *expectedUpdatedAt) {
+					writeConflict()
+					return
+				}
+			}
+			updated, err = s.Store.UpdatePolicy(r.Context(), update, "admin")
+		}
 		if errors.Is(err, ErrInvalidPolicy) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, ErrConflict) {
+			writeConflict()
 			return
 		}
 		if err != nil {
 			http.Error(w, "policy save failed", http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, updated)
-	case r.URL.Path == "/admin/overview" && r.Method == http.MethodGet:
-		since, until, rangeErr := overviewRange(r.URL.Query(), time.Now().UTC())
-		if rangeErr != nil {
-			http.Error(w, rangeErr.Error(), http.StatusBadRequest)
-			return
+		if savedAt.IsZero() {
+			savedAt = s.currentPolicyUpdatedAt(r.Context(), updated)
 		}
-		result, err := s.Store.Overview(r.Context(), since, until)
+		if savedAt.IsZero() {
+			savedAt = time.Now().UTC()
+		}
+		s.ops().setPolicyUpdatedAt(savedAt)
+		switchLabel := func(on bool) string {
+			if on {
+				return "开启"
+			}
+			return "关闭"
+		}
+		s.recordAdminAudit(r, "policy.update", "policy", "default", fmt.Sprintf("更新审核策略（场景数：%d，网关审核：%s，审核 API：%s）", len(updated.Scenes), switchLabel(updated.Enabled), switchLabel(updated.ReviewAPIEnabled)), current, updated)
+
+		payload, err := policyPayloadWithMeta(updated, savedAt, nil)
 		if err != nil {
-			http.Error(w, "statistics unavailable", http.StatusServiceUnavailable)
+			writeJSON(w, updated)
 			return
 		}
-		writeJSON(w, result)
+		writeJSON(w, payload)
 	case r.URL.Path == "/admin/events" && r.Method == http.MethodGet:
-		q := r.URL.Query()
-		f, err := analyticsFilter(q)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		offset, _ := strconv.Atoi(q.Get("offset"))
-		if offset < 0 {
-			offset = 0
-		}
-		source := q.Get("request_source")
-		if source != "" && source != "gateway" && source != "review_api" {
-			http.Error(w, "记录来源无效", 400)
-			return
-		}
-		includeUnreviewed, parseErr := strconv.ParseBool(q.Get("include_unreviewed"))
-		if q.Get("include_unreviewed") != "" && parseErr != nil {
-			http.Error(w, "未送审记录开关无效", http.StatusBadRequest)
-			return
-		}
-		items, err := s.Store.Events(r.Context(), EventFilter{Since: f.Since, Until: f.Until, Endpoint: f.Endpoint, Model: f.Model, Scene: q.Get("scene"), ErrorKind: q.Get("error_kind"), Kind: q.Get("kind"), Action: q.Get("action"), Search: q.Get("search"), CredentialID: q.Get("credential_id"), ClientIP: q.Get("client_ip"), SessionID: q.Get("session_id"), RequestSource: source, IncludeUnreviewed: includeUnreviewed, Limit: 50, Offset: offset})
-		if err != nil {
-			http.Error(w, "events unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		previews := make([]Event, len(items))
-		for i, item := range items {
-			previews[i] = previewEvent(item)
-		}
-		writeJSON(w, previews)
+		s.handleListEvents(w, r)
 	case strings.HasPrefix(r.URL.Path, "/admin/events/") && r.Method == http.MethodGet:
 		id := strings.TrimPrefix(r.URL.Path, "/admin/events/")
 		fullText := strings.HasSuffix(id, "/text")
@@ -258,22 +307,6 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, previewEvent(item))
-	case r.URL.Path == "/admin/policy-changes" && r.Method == http.MethodGet:
-		items, err := s.Store.Changes(r.Context())
-		if err != nil {
-			http.Error(w, "changes unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		writeJSON(w, items)
-	case r.URL.Path == "/admin/runtime" && r.Method == http.MethodGet:
-		s.statusMu.Lock()
-		state := s.classifierState
-		if state == "" {
-			state = "not_checked"
-		}
-		value := map[string]any{"classifier": state, "last_checked_at": s.lastCheckedAt, "last_error_kind": s.lastErrorKind, "last_error_at": s.lastErrorAt}
-		s.statusMu.Unlock()
-		writeJSON(w, value)
 	default:
 		http.NotFound(w, r)
 	}
@@ -389,22 +422,37 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := newID()
-	if err := s.Security.PutAdminSession(r.Context(), s.adminSessionID(token), adminSessionTTL); err != nil {
+	sessionID := s.adminSessionID(token)
+	now := time.Now().UTC()
+	if err := s.Security.PutAdminSession(r.Context(), sessionID, adminSessionTTL); err != nil {
 		http.Error(w, "登录状态暂不可用", http.StatusServiceUnavailable)
 		return
 	}
+	meta := AdminSessionMeta{
+		ID:        sessionID,
+		ClientIP:  s.clientIP(r),
+		UserAgent: privacy.RedactText(r.UserAgent()),
+		CreatedAt: now,
+		ExpiresAt: now.Add(adminSessionTTL),
+	}
+	s.ops().putSession(meta)
+	if metaStore, ok := s.Security.(AdminSessionMetaStore); ok {
+		_ = metaStore.PutAdminSessionMeta(r.Context(), meta, adminSessionTTL)
+	}
 	// #nosec G124 -- Local HTTP is bound to loopback; HTTPS requests receive Secure cookies.
-	http.SetCookie(w, &http.Cookie{Name: "sael_session", Value: token, Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(r.Header.Get("Origin"), "https://"), Expires: time.Now().Add(adminSessionTTL), MaxAge: int(adminSessionTTL.Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: "sael_session", Value: token, Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(r.Header.Get("Origin"), "https://"), Expires: now.Add(adminSessionTTL), MaxAge: int(adminSessionTTL.Seconds())})
 	writeJSON(w, map[string]bool{"authenticated": true})
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	cookie, _ := r.Cookie("sael_session")
 	if cookie != nil {
-		if err := s.Security.DeleteAdminSession(r.Context(), s.adminSessionID(cookie.Value)); err != nil {
+		sessionID := s.adminSessionID(cookie.Value)
+		if err := s.Security.DeleteAdminSession(r.Context(), sessionID); err != nil {
 			http.Error(w, "退出登录暂不可用", http.StatusServiceUnavailable)
 			return
 		}
+		s.ops().deleteSession(sessionID)
 	}
 	// #nosec G124 -- Matches the session cookie in local HTTP and HTTPS deployments.
 	http.SetCookie(w, &http.Cookie{Name: "sael_session", Path: "/admin", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(r.Header.Get("Origin"), "https://")})

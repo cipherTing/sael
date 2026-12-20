@@ -14,27 +14,31 @@ import (
 
 // Config contains the deployment settings needed to start the gateway.
 type Config struct {
-	MaxRequestBodySize      int64
-	MaxInFlightBodyBytes    int64
-	MaxHeaderBytes          int
-	ReadHeaderTimeout       time.Duration
-	IdleTimeout             time.Duration
-	AsyncReviewConcurrency  int
-	TrustedProxies          []netip.Prefix
-	DatabaseURL             string
-	RedisURL                string
-	Upstream                *url.URL
-	AdminPassword           string
-	CredentialEncryptionKey string
-	ReviewCacheRedisURL     string
-	Listen                  string
-	AdminListen             string
-	PublicIngressURL        string
-	WebDir                  string
-	CLIPath                 string
-	SpoolPath               string
-	Timeout                 time.Duration
-	JevMaxInputChars        int
+	MaxRequestBodySize          int64
+	AdminMaxBodyBytes           int64
+	MaxInFlightBodyBytes        int64
+	MaxHeaderBytes              int
+	ReadHeaderTimeout           time.Duration
+	IdleTimeout                 time.Duration
+	AsyncReviewConcurrency      int
+	ReviewAPIMaxConcurrent      int
+	UpstreamMaxIdleConnsPerHost int
+	ClassifierMode              string
+	TrustedProxies              []netip.Prefix
+	DatabaseURL                 string
+	RedisURL                    string
+	Upstream                    *url.URL
+	AdminPassword               string
+	CredentialEncryptionKey     string
+	ReviewCacheRedisURL         string
+	Listen                      string
+	AdminListen                 string
+	PublicIngressURL            string
+	WebDir                      string
+	CLIPath                     string
+	SpoolPath                   string
+	Timeout                     time.Duration
+	JevMaxInputChars            int
 }
 
 // Load reads and validates a gateway configuration.
@@ -146,11 +150,21 @@ func Load(getenv func(string) string) (Config, error) {
 		c.JevMaxInputChars = value
 	}
 	c.MaxRequestBodySize = 256 << 20
+	c.AdminMaxBodyBytes = 2 << 20
 	c.MaxInFlightBodyBytes = 512 << 20
 	c.MaxHeaderBytes = 64 << 10
 	c.ReadHeaderTimeout = 10 * time.Second
 	c.IdleTimeout = 120 * time.Second
-	c.AsyncReviewConcurrency = 256
+	c.AsyncReviewConcurrency = 1024
+	c.ReviewAPIMaxConcurrent = 256
+	c.UpstreamMaxIdleConnsPerHost = 512
+	c.ClassifierMode = "in_process"
+	if raw := strings.ToLower(strings.TrimSpace(getenv("SAEL_CLASSIFIER_MODE"))); raw != "" {
+		if raw != "in_process" && raw != "cli" {
+			return c, errors.New("SAEL_CLASSIFIER_MODE must be in_process or cli")
+		}
+		c.ClassifierMode = raw
+	}
 	for _, item := range []struct {
 		key    string
 		target *time.Duration
@@ -166,7 +180,12 @@ func Load(getenv func(string) string) (Config, error) {
 	for _, item := range []struct {
 		key    string
 		target *int
-	}{{"MAX_HEADER_BYTES", &c.MaxHeaderBytes}, {"ASYNC_REVIEW_CONCURRENCY", &c.AsyncReviewConcurrency}} {
+	}{
+		{"MAX_HEADER_BYTES", &c.MaxHeaderBytes},
+		{"ASYNC_REVIEW_CONCURRENCY", &c.AsyncReviewConcurrency},
+		{"REVIEW_API_MAX_CONCURRENT", &c.ReviewAPIMaxConcurrent},
+		{"UPSTREAM_MAX_IDLE_CONNS_PER_HOST", &c.UpstreamMaxIdleConnsPerHost},
+	} {
 		if raw := getenv(item.key); raw != "" {
 			value, err := strconv.Atoi(raw)
 			if err != nil || value <= 0 {
@@ -181,6 +200,13 @@ func Load(getenv func(string) string) (Config, error) {
 			return c, errors.New("MAX_REQUEST_BODY_SIZE must be a positive byte count")
 		}
 		c.MaxRequestBodySize = value
+	}
+	if raw := getenv("ADMIN_MAX_BODY_BYTES"); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value <= 0 {
+			return c, errors.New("ADMIN_MAX_BODY_BYTES must be a positive byte count")
+		}
+		c.AdminMaxBodyBytes = value
 	}
 	if raw := getenv("MAX_INFLIGHT_BODY_BYTES"); raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)

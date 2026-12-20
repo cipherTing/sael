@@ -23,7 +23,7 @@ func (s *RedisStore) persist(ctx context.Context, b ingestBatch) error {
 		slog.Warn("Redis telemetry unavailable; using local spool", "error", err)
 	}
 	s.spooling = true
-	return appendSpool(s.spoolPath+".redis", b)
+	return appendSpoolWithLimit(s.spoolPath+".redis", b, s.redisSpoolLimit(), s.spoolPath+".redis.replay")
 }
 
 func (s *RedisStore) replay(ctx context.Context) error {

@@ -23,6 +23,7 @@ type ReviewAPIKey struct {
 	CreatedAt    time.Time  `json:"created_at"`
 	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
 	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	Disabled     bool       `json:"disabled"`
 	RequestCount int64      `json:"request_count,omitempty"`
 }
 
@@ -81,13 +82,16 @@ type ReviewAPIStore interface {
 }
 
 type reviewAPIResponse struct {
-	ID      string           `json:"id"`
-	Object  string           `json:"object"`
-	Created int64            `json:"created"`
-	Flagged bool             `json:"flagged"`
-	Action  policy.Action    `json:"action"`
-	Scenes  []ReviewAPIScene `json:"scenes"`
-	Scores  []ReviewAPIScore `json:"scores"`
+	ID            string           `json:"id"`
+	Object        string           `json:"object"`
+	Created       int64            `json:"created"`
+	Flagged       bool             `json:"flagged"`
+	Action        policy.Action    `json:"action"`
+	Scenes        []ReviewAPIScene `json:"scenes"`
+	Scores        []ReviewAPIScore `json:"scores"`
+	Folded        bool             `json:"folded,omitempty"`
+	OriginalChars int              `json:"original_chars,omitempty"`
+	OmittedChars  int              `json:"omitted_chars,omitempty"`
 }
 
 // ReviewAPIScore is a real classifier measurement; cache hits have no scores.

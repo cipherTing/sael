@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -46,6 +49,8 @@ type configuredClassifier interface {
 type Event struct {
 	sessionPlan     *sessionBlockPlan
 	previewChars    *int
+	redacted        bool
+	hydrate         func(*Event)
 	ContentType     string              `json:"content_type,omitempty"`
 	RequestBytes    int64               `json:"request_bytes,omitempty"`
 	ExecutionMode   policy.ReviewMode   `json:"execution_mode,omitempty"`
@@ -76,6 +81,9 @@ type Event struct {
 	TextAvailable   bool                `json:"text_available"`
 	TextChars       int                 `json:"text_chars"`
 	Text            string              `json:"text,omitempty"`
+	TextFolded      bool                `json:"text_folded,omitempty"`
+	OmittedChars    int                 `json:"omitted_chars,omitempty"`
+	Transport       string              `json:"transport,omitempty"`
 	Trace           []policy.SceneTrace `json:"trace,omitempty"`
 	Scores          []policy.Answer     `json:"scores,omitempty"`
 	Decision        policy.Decision     `json:"decision"`
@@ -93,6 +101,7 @@ type Count struct {
 	UserInput        bool            `json:"-"`
 	CacheLookup      bool            `json:"cache_lookup,omitempty"`
 	CacheHit         bool            `json:"cache_hit,omitempty"`
+	Folded           bool            `json:"folded,omitempty"`
 	ID               string          `json:"id"`
 	Time             time.Time       `json:"time"`
 	Protocol         string          `json:"protocol"`
@@ -115,8 +124,9 @@ type TrendPoint struct {
 	ClassifierSamples int64     `json:"classifier_samples"`
 }
 
-// NamedCount is an aggregated scene or question count.
+// NamedCount is an aggregated scene, question, outcome, or key count.
 type NamedCount struct {
+	ID    string `json:"id,omitempty"`
 	Name  string `json:"name"`
 	Count int64  `json:"count"`
 }
@@ -145,13 +155,14 @@ type EventFilter struct {
 	Kind, Action, Search              string
 	Endpoint, Model, Scene, ErrorKind string
 	ClientIP, SessionID, CredentialID string
-	RequestSource                     string
+	RequestSource, ReviewAPIKeyID     string
 	IncludeUnreviewed                 bool
 	Limit, Offset                     int
 }
 
 // PolicyChange keeps the policy before and after a saved update.
 type PolicyChange struct {
+	ID     int64         `json:"id,omitempty"`
 	Time   time.Time     `json:"time"`
 	Actor  string        `json:"actor"`
 	Before policy.Policy `json:"before"`
@@ -193,17 +204,35 @@ func (b *relayBuffers) Get() []byte {
 }
 func (b *relayBuffers) Put(v []byte) { b.Pool.Put((*[32 * 1024]byte)(v)) }
 
+// GuardrailsSnapshot reports active resource guardrails and live utilization counters.
+type GuardrailsSnapshot struct {
+	MaxBodyBytes           int64 `json:"max_body_bytes"`
+	MaxInFlightBodyBytes   int64 `json:"max_in_flight_body_bytes"`
+	InFlightBodyBytes      int64 `json:"in_flight_body_bytes"`
+	BodyReadTimeoutMS      int64 `json:"body_read_timeout_ms"`
+	WSReadLimit            int64 `json:"ws_read_limit"`
+	AsyncReviewConcurrency int   `json:"async_review_concurrency"`
+	ReviewActive           int   `json:"review_active"`
+	ReviewAPIMaxConcurrent int   `json:"review_api_max_concurrent"`
+	ReviewAPIActive        int64 `json:"review_api_active"`
+	WSActiveConns          int64 `json:"ws_active_conns"`
+	GoMemLimitBytes        int64 `json:"go_mem_limit_bytes"`
+	HeapAllocBytes         int64 `json:"heap_alloc_bytes"`
+}
+
 // Server handles supported AI requests and authenticated admin routes.
 type Server struct {
 	Updates                *version.Checker
 	ReviewCache            ReviewCache
 	Security               SecurityStore
 	MaxBodyBytes           int64
+	AdminMaxBodyBytes      int64
 	MaxInFlightBodyBytes   int64
 	BodyReadTimeout        time.Duration
 	WSReadLimit            int64
 	inFlightBodyBytes      atomic.Int64
 	reviewAPIActive        atomic.Int64
+	ReviewAPIMaxConcurrent int
 	reviewMu               sync.Mutex
 	reviewWG               sync.WaitGroup
 	reviewActive           int
@@ -215,6 +244,8 @@ type Server struct {
 	wsContext              context.Context
 	wsCancel               context.CancelFunc
 	wsWG                   sync.WaitGroup
+	wsActiveConns          atomic.Int64
+	activeWSSessions       sync.Map
 	wsDialTimeout          time.Duration
 	wsWriteTimeout         time.Duration
 	wsPingInterval         time.Duration
@@ -225,6 +256,7 @@ type Server struct {
 	buffers                relayBuffers
 	Store                  Store
 	Classifier             Classifier
+	ClassifierMode         string
 	AdminPassword          string
 	Timeout                time.Duration
 	IngressAddress         string
@@ -235,13 +267,14 @@ type Server struct {
 	lastCheckedAt          time.Time
 	lastErrorKind          string
 	lastErrorAt            time.Time
+	lastClassifierMS       atomic.Int64
 }
 
 // New wires the saved configuration and classifier into an HTTP server.
 func New(store Store, classifier Classifier, adminPassword string) *Server {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 256
-	transport.MaxIdleConnsPerHost = 256
+	transport.MaxIdleConns = 1024
+	transport.MaxIdleConnsPerHost = 512
 	transport.IdleConnTimeout = 60 * time.Second
 	transport.WriteBufferSize = 32 << 10
 	transport.ReadBufferSize = 32 << 10
@@ -255,10 +288,12 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 		Store:                  store,
 		Security:               security,
 		MaxBodyBytes:           256 << 20,
+		AdminMaxBodyBytes:      defaultAdminMaxBodyBytes,
 		MaxInFlightBodyBytes:   defaultMaxInFlightBodyBytes,
 		BodyReadTimeout:        defaultBodyReadTimeout,
 		WSReadLimit:            defaultWSReadLimit,
-		AsyncReviewConcurrency: 256,
+		AsyncReviewConcurrency: 1024,
+		ReviewAPIMaxConcurrent: defaultReviewAPIMaxConcurrent,
 		reviewContext:          ctx,
 		reviewCancel:           cancel,
 		wsContext:              wsCtx,
@@ -269,9 +304,103 @@ func New(store Store, classifier Classifier, adminPassword string) *Server {
 		wsIdleTimeout:          time.Hour,
 		wsDrainTimeout:         1200 * time.Millisecond,
 		Classifier:             classifier,
+		ClassifierMode:         "in_process",
 		AdminPassword:          adminPassword,
 		Timeout:                5 * time.Second,
 	}
+}
+
+// SetUpstreamMaxIdleConnsPerHost configures the upstream connection pool size.
+func (s *Server) SetUpstreamMaxIdleConnsPerHost(n int) {
+	if s == nil || s.transport == nil || n <= 0 {
+		return
+	}
+	s.transport.MaxIdleConnsPerHost = n
+	if s.transport.MaxIdleConns < n {
+		s.transport.MaxIdleConns = n
+	}
+}
+
+// ClassifierModeName reports the active classifier runtime mode ("in_process" or "cli").
+func (s *Server) ClassifierModeName() string {
+	if s != nil && s.ClassifierMode != "" {
+		return s.ClassifierMode
+	}
+	return "in_process"
+}
+
+// GuardrailsSnapshot returns a thread-safe snapshot of gateway guardrails and live utilization.
+func (s *Server) GuardrailsSnapshot() GuardrailsSnapshot {
+	s.reviewMu.Lock()
+	reviewActive := s.reviewActive
+	s.reviewMu.Unlock()
+
+	memLimit := debug.SetMemoryLimit(-1)
+	if memLimit < 0 || memLimit == math.MaxInt64 {
+		memLimit = 0
+	}
+	samples := [1]metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(samples[:])
+	var heapAlloc int64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapAlloc = int64(samples[0].Value.Uint64())
+	}
+
+	return GuardrailsSnapshot{
+		MaxBodyBytes:           s.MaxBodyBytes,
+		MaxInFlightBodyBytes:   s.MaxInFlightBodyBytes,
+		InFlightBodyBytes:      s.inFlightBodyBytes.Load(),
+		BodyReadTimeoutMS:      s.BodyReadTimeout.Milliseconds(),
+		WSReadLimit:            s.effectiveWSReadLimit(nil),
+		AsyncReviewConcurrency: s.AsyncReviewConcurrency,
+		ReviewActive:           reviewActive,
+		ReviewAPIMaxConcurrent: s.effectiveReviewAPIMaxConcurrent(),
+		ReviewAPIActive:        s.reviewAPIActive.Load(),
+		WSActiveConns:          s.wsActiveConns.Load(),
+		GoMemLimitBytes:        memLimit,
+		HeapAllocBytes:         heapAlloc,
+	}
+}
+
+func (s *Server) registerWSSession(ws *wsSessionState) {
+	if s == nil || ws == nil {
+		return
+	}
+	s.activeWSSessions.Store(ws, struct{}{})
+	s.wsActiveConns.Add(1)
+}
+
+func (s *Server) unregisterWSSession(ws *wsSessionState) {
+	if s == nil || ws == nil {
+		return
+	}
+	if _, loaded := s.activeWSSessions.LoadAndDelete(ws); loaded {
+		s.wsActiveConns.Add(-1)
+	}
+}
+
+// InvalidateFrozenSessions clears local connFrozen flags on active WebSocket
+// connections matching keys (or all active WS sessions when keys is empty),
+// forcing the next turn to re-check the live session-block store immediately.
+func (s *Server) InvalidateFrozenSessions(keys ...string) {
+	if s == nil {
+		return
+	}
+	var matchSet map[string]struct{}
+	if len(keys) > 0 {
+		matchSet = make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if k != "" {
+				matchSet[k] = struct{}{}
+			}
+		}
+	}
+	s.activeWSSessions.Range(func(k, _ any) bool {
+		if ws, ok := k.(*wsSessionState); ok && ws != nil {
+			ws.invalidateFrozen(matchSet)
+		}
+		return true
+	})
 }
 
 // Close releases idle outbound connections owned by this gateway.
@@ -332,10 +461,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // AdminHandler exposes authenticated management routes on the management listener only.
 func (s *Server) AdminHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.limitBody(w, r) {
+		if !s.limitAdminBody(w, r) {
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, "/admin/") {
+		if !strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != "/metrics" {
 			http.NotFound(w, r)
 			return
 		}
@@ -597,24 +726,6 @@ func (s *Server) prepareModeratedRequest(w http.ResponseWriter, r *http.Request,
 		credential = state.key
 	}
 	if isMultipartImages {
-		model, err := protocol.ExtractModel(r.URL.Path, contentType, body)
-		if err != nil {
-			_ = bodyReader.Close()
-			count.Outcome = "invalid_multipart"
-			s.observeIngress(r.Context(), count)
-			s.recordCount(count)
-			setLocalID()
-			http.Error(w, "invalid multipart request", http.StatusBadRequest)
-			return nil, false
-		}
-		count.Model = model
-		applies := func(scene policy.Scene) bool { return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(model) }
-		if !slices.ContainsFunc(p.Scenes, applies) {
-			count.Outcome = "no_scene"
-			s.observeIngress(r.Context(), count)
-			s.recordCount(count)
-			return bodyReader, true
-		}
 		meta, err := protocol.ExtractWithContentType(r.URL.Path, contentType, body)
 		if err != nil {
 			_ = bodyReader.Close()
@@ -625,8 +736,18 @@ func (s *Server) prepareModeratedRequest(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "invalid multipart request", http.StatusBadRequest)
 			return nil, false
 		}
+		count.Model = meta.Model
+		applies := func(scene policy.Scene) bool {
+			return scene.AppliesTo(count.Protocol) && scene.AppliesToModel(meta.Model)
+		}
+		if !slices.ContainsFunc(p.Scenes, applies) {
+			count.Outcome = "no_scene"
+			s.observeIngress(r.Context(), count)
+			s.recordCount(count)
+			return bodyReader, true
+		}
 		blockPlan := sessionPlanForParsedRequest(r, credential, s.clientIP(r), nil, meta.Protocol)
-		res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
+		res := s.evaluateTurn(r.Context(), r, "http", requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
 		if res.canceled {
 			_ = bodyReader.Close()
 			abortCanceledRequest(w, r)
@@ -678,7 +799,7 @@ func (s *Server) prepareModeratedRequest(w http.ResponseWriter, r *http.Request,
 		return nil, false
 	}
 	blockPlan := sessionPlanForParsedRequest(r, credential, s.clientIP(r), &parsed, meta.Protocol)
-	res := s.evaluateTurn(r.Context(), r, requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
+	res := s.evaluateTurn(r.Context(), r, "http", requestID, contentType, r.ContentLength, p, state, meta, count, blockPlan, applies)
 	if res.canceled {
 		_ = bodyReader.Close()
 		abortCanceledRequest(w, r)
@@ -718,7 +839,7 @@ type turnResult struct {
 	outcome      string
 }
 
-func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, contentType string, requestBytes int64, p policy.Policy, state *forwardState, meta protocol.Request, count Count, blockPlan sessionBlockPlan, applies func(policy.Scene) bool) turnResult {
+func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, transport, requestID, contentType string, requestBytes int64, p policy.Policy, state *forwardState, meta protocol.Request, count Count, blockPlan sessionBlockPlan, applies func(policy.Scene) bool) turnResult {
 	if ctx.Err() != nil {
 		return turnResult{canceled: true}
 	}
@@ -735,7 +856,7 @@ func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, c
 	if meta.SessionID != "" {
 		blockPlan.explicit = hashSessionKey(credential, meta.SessionID)
 	}
-	event := s.baseEvent(r, requestID, contentType, requestBytes, meta, p)
+	event := s.baseEvent(r, transport, requestID, contentType, requestBytes, meta, p)
 	if event.CredentialID == "" && state != nil {
 		event.CredentialID = state.key
 	}
@@ -825,7 +946,18 @@ func (s *Server) evaluateTurn(ctx context.Context, r *http.Request, requestID, c
 	}
 	ttl := winningSceneFreezeTTL(p, decision)
 	if ttl > 0 {
-		s.rememberSessionBlock(ctx, blockPlan, ttl)
+		sessionID := event.SessionID
+		if sessionID == "" {
+			sessionID = meta.SessionID
+		}
+		s.rememberSessionBlockWithMeta(ctx, blockPlan, ttl, sessionBlockMetaContext{
+			SceneID:      decision.SceneID,
+			SceneName:    decision.SceneName,
+			Reason:       decision.Reason,
+			MaskedKey:    event.MaskedKey,
+			SessionID:    sessionID,
+			CredentialID: event.CredentialID,
+		})
 	}
 	var blockMessage string
 	if decision.Action == policy.Block {
@@ -846,35 +978,83 @@ func shortSessionRef(value string) string {
 	return value[:12]
 }
 
-func (s *Server) baseEvent(r *http.Request, requestID, contentType string, requestBytes int64, meta protocol.Request, p policy.Policy) Event {
-	parsedContentType, _, _ := mime.ParseMediaType(contentType)
-	event := Event{ID: newID(), Time: time.Now().UTC(), RequestID: requestID,
-		Protocol: meta.Protocol, EndpointGroup: protocol.Group(meta.Protocol), ImageOperation: protocol.ImageOperation(meta.Protocol), Endpoint: r.URL.Path, Model: meta.Model, Stream: meta.Stream,
-		HasNonText: meta.HasNonText, Text: meta.Text, InputChars: utf8.RuneCountInString(meta.Text),
-		ContentType: parsedContentType, RequestBytes: requestBytes,
-		Parameters: meta.Parameters, ClientIP: s.clientIP(r), UserAgent: privacy.RedactText(r.UserAgent()),
-		SessionID: meta.SessionID, ClientRequestID: requestHeader(r, "X-Client-Request-Id", "X-Request-Id")}
-	if state, ok := r.Context().Value(forwardStateKey{}).(*forwardState); ok && state != nil {
-		event.CredentialID = state.key
+func (e *Event) ensureHydrated() {
+	if e.hydrate != nil {
+		fn := e.hydrate
+		e.hydrate = nil
+		fn(e)
 	}
-	if event.SessionID == "" {
-		event.SessionID = meta.SessionID
+}
+
+func fastMediaType(contentType string) string {
+	switch contentType {
+	case "":
+		return ""
+	case "application/json", "application/json; charset=utf-8", "application/json;charset=utf-8":
+		return "application/json"
+	case "text/plain", "text/plain; charset=utf-8":
+		return "text/plain"
 	}
-	event.previewChars = p.PreviewChars
+	parsed, _, _ := mime.ParseMediaType(contentType)
+	return parsed
+}
+
+func (s *Server) baseEvent(r *http.Request, transport, requestID, contentType string, requestBytes int64, meta protocol.Request, p policy.Policy) Event {
+	event := Event{
+		Time:         time.Now().UTC(),
+		RequestID:    requestID,
+		Transport:    transport,
+		Protocol:     meta.Protocol,
+		Endpoint:     r.URL.Path,
+		Model:        meta.Model,
+		Text:         meta.Text,
+		previewChars: p.PreviewChars,
+	}
+	event.hydrate = func(e *Event) {
+		e.EndpointGroup = protocol.Group(meta.Protocol)
+		e.ImageOperation = protocol.ImageOperation(meta.Protocol)
+		e.Stream = meta.Stream
+		e.HasNonText = meta.HasNonText
+		if e.InputChars == 0 && meta.Text != "" {
+			e.InputChars = utf8.RuneCountInString(meta.Text)
+		}
+		e.ContentType = fastMediaType(contentType)
+		e.RequestBytes = requestBytes
+		e.Parameters = meta.Parameters
+		e.ClientIP = s.clientIP(r)
+		e.UserAgent = r.UserAgent()
+		e.SessionID = meta.SessionID
+		e.ClientRequestID = requestHeader(r, "X-Client-Request-Id", "X-Request-Id")
+		if e.CredentialID == "" {
+			if state, ok := r.Context().Value(forwardStateKey{}).(*forwardState); ok && state != nil {
+				e.CredentialID = state.key
+			}
+		}
+	}
 	return event
+}
+
+func (s *Server) recordClassifierLatency(ms int64) {
+	if ms <= 0 {
+		ms = 1
+	}
+	s.lastClassifierMS.Store(ms)
 }
 
 func (s *Server) markClassifier(err error, timedOut bool) {
 	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
 	s.lastCheckedAt = time.Now().UTC()
 	if err == nil {
 		s.classifierState = "ok"
+		s.statusMu.Unlock()
 		return
 	}
+	kind := classifierErrorKind(err, timedOut)
 	s.classifierState = "error"
 	s.lastErrorAt = s.lastCheckedAt
-	s.lastErrorKind = classifierErrorKind(err, timedOut)
+	s.lastErrorKind = kind
+	s.statusMu.Unlock()
+	s.NotifyAlert("classifier_error", "critical", "分类器调用异常", "分类器返回错误："+kind)
 }
 
 func classifierErrorKind(err error, timedOut bool) string {
@@ -887,10 +1067,34 @@ func classifierErrorKind(err error, timedOut bool) string {
 	return "classifier_unavailable"
 }
 
+const minStoredEventFoldLimit = 10000
+
 func (s *Server) writeEvent(ctx context.Context, e Event) {
+	e.ensureHydrated()
+	if e.ID == "" {
+		e.ID = newID()
+	}
 	if e.SessionSource == "" && e.sessionPlan != nil {
 		if transcript := e.sessionPlan.history(); transcript.exact != "" {
 			e.SessionSource, e.SessionRef = "history", shortSessionRef(transcript.exact)
+		}
+	}
+	// Cap huge exempt/sampled/warning stored text so multi-MB prompts never become
+	// TOAST blobs, while keeping normal-length hits 100% untouched.
+	if !e.TextFolded && e.Kind != "hit" && len(e.Text) > minStoredEventFoldLimit {
+		chars := utf8.RuneCountInString(e.Text)
+		if chars > minStoredEventFoldLimit {
+			limit := minStoredEventFoldLimit
+			if cfg, err := s.Store.Jev(ctx); err == nil && cfg.inputLimit() > limit {
+				limit = cfg.inputLimit()
+			}
+			if chars > limit {
+				folded := FoldHeadTail(e.Text, limit)
+				e.Text = folded.Text
+				e.TextFolded = folded.Folded
+				e.OmittedChars = folded.OmittedChars
+				e.InputChars = folded.OriginalChars
+			}
 		}
 	}
 	previewChars := e.previewChars
@@ -902,9 +1106,11 @@ func (s *Server) writeEvent(ctx context.Context, e Event) {
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err := s.Store.WriteEvent(writeCtx, e); err != nil {
-		slog.Error("record event failed", "error", err, "request_id", e.RequestID)
+	writeErr := s.Store.WriteEvent(writeCtx, e)
+	if writeErr != nil {
+		slog.Error("record event failed", "error", writeErr, "request_id", e.RequestID)
 	}
+	s.checkSpoolAlert(writeErr != nil)
 }
 
 func newID() string {
@@ -939,7 +1145,7 @@ func truncateRunes(text string, length int) string {
 func requestHeader(r *http.Request, keys ...string) string {
 	for _, key := range keys {
 		if value := strings.TrimSpace(r.Header.Get(key)); value != "" {
-			return privacy.RedactText(value)
+			return value
 		}
 	}
 	return ""

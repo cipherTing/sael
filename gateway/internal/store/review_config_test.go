@@ -102,6 +102,7 @@ func TestJevTokenLimitUpgradeResetsToDefaultCharacters(t *testing.T) {
 	}
 	// Recreate the pre-upgrade schema with an administrator's old token limit.
 	_, err = s.pool.Exec(ctx, `
+		DROP TABLE IF EXISTS gateway_schema_migrations;
 		ALTER TABLE gateway_jev DROP COLUMN max_input_chars;
 		ALTER TABLE gateway_jev ADD COLUMN max_input_tokens integer;
 		UPDATE gateway_jev SET max_input_tokens=28800 WHERE id=1;

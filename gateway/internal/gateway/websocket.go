@@ -3,7 +3,6 @@ package gateway
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -372,9 +371,9 @@ func wsStatusAllowsBody(status int) bool {
 func (s *Server) writeWSHandshakeError(w http.ResponseWriter, resp *http.Response) {
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	if (enc == "gzip" || enc == "x-gzip") && resp.Body != nil && wsStatusAllowsBody(resp.StatusCode) {
-		gz, err := gzip.NewReader(io.LimitReader(resp.Body, maxWSHandshakeErrorBytes))
+		gz, err := acquireGzipReader(io.LimitReader(resp.Body, maxWSHandshakeErrorBytes))
 		if err == nil {
-			defer func() { _ = gz.Close() }()
+			defer releaseGzipReader(gz)
 			copyHeadersFiltered(w.Header(), resp.Header, false, "Content-Length", "Content-Encoding")
 			w.WriteHeader(resp.StatusCode)
 			buf := s.buffers.Get()
@@ -437,6 +436,8 @@ type wsSessionState struct {
 	sessionModel       string
 	coldTurnBypass     bool
 	connFrozen         atomic.Bool
+	frozenMu           sync.Mutex
+	frozenKeys         map[string]struct{}
 	clientStopped      atomic.Bool
 	clientDraining     atomic.Bool
 	clientReadPaused   atomic.Bool
@@ -445,6 +446,47 @@ type wsSessionState struct {
 	transcript         wsTranscriptState
 	lastResponseID     atomic.Value
 	clientWriteMu      sync.Mutex
+}
+
+func (ws *wsSessionState) markFrozen(keys ...string) {
+	if ws == nil {
+		return
+	}
+	ws.frozenMu.Lock()
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if ws.frozenKeys == nil {
+			ws.frozenKeys = make(map[string]struct{}, len(keys))
+		}
+		ws.frozenKeys[k] = struct{}{}
+	}
+	ws.connFrozen.Store(true)
+	ws.frozenMu.Unlock()
+}
+
+func (ws *wsSessionState) invalidateFrozen(matchSet map[string]struct{}) {
+	if ws == nil || !ws.connFrozen.Load() {
+		return
+	}
+	ws.frozenMu.Lock()
+	defer ws.frozenMu.Unlock()
+	if !ws.connFrozen.Load() {
+		return
+	}
+	if len(matchSet) == 0 || len(ws.frozenKeys) == 0 {
+		ws.connFrozen.Store(false)
+		clear(ws.frozenKeys)
+		return
+	}
+	for k := range matchSet {
+		if _, ok := ws.frozenKeys[k]; ok {
+			ws.connFrozen.Store(false)
+			clear(ws.frozenKeys)
+			return
+		}
+	}
 }
 
 func (ws *wsSessionState) getLastResponseID() string {
@@ -1022,6 +1064,8 @@ func (s *Server) relayWebSocket(
 
 	wsState := &wsSessionState{coldTurnBypass: coldTurnBypass}
 	wsState.lastResponseID.Store("")
+	s.registerWSSession(wsState)
+	defer s.unregisterWSSession(wsState)
 
 	relay := &wsRelay{
 		server:          s,
@@ -1416,7 +1460,7 @@ func (s *Server) handleWSTurnParsed(
 		if meta.SessionID == "" {
 			meta.SessionID = blockPlan.sessionID
 		}
-		event := s.baseEvent(r, requestID, "application/json", int64(len(payload)), meta, p)
+		event := s.baseEvent(r, "ws", requestID, "application/json", int64(len(payload)), meta, p)
 		if event.CredentialID == "" {
 			event.CredentialID = credential
 		}
@@ -1438,13 +1482,28 @@ func (s *Server) handleWSTurnParsed(
 		return false, wsPromptGuardBlockError(p.FormatBlockMessage(requestID, r.URL.Path, meta.Model))
 	}
 
-	res := s.evaluateTurn(turnCtx, r, requestID, "application/json", int64(len(payload)), p, state, meta, count, blockPlan, applies)
+	res := s.evaluateTurn(turnCtx, r, "ws", requestID, "application/json", int64(len(payload)), p, state, meta, count, blockPlan, applies)
 	if res.canceled {
 		return false, nil
 	}
 	if res.blocked {
 		if res.frozen && wsState != nil {
-			wsState.connFrozen.Store(true)
+			transcript := blockPlan.history()
+			keys := make([]string, 0, 4+len(blockPlan.extraKeys))
+			if blockPlan.explicit != "" {
+				keys = append(keys, blockPlan.explicit)
+			}
+			keys = append(keys, blockPlan.extraKeys...)
+			if transcript.scope != "" {
+				keys = append(keys, transcript.scope)
+			}
+			if transcript.exact != "" {
+				keys = append(keys, transcript.exact)
+			}
+			if transcript.preLatest != "" {
+				keys = append(keys, transcript.preLatest)
+			}
+			wsState.markFrozen(keys...)
 		}
 		return false, wsPromptGuardBlockError(res.blockMessage)
 	}
@@ -1566,11 +1625,104 @@ func extractWSUpstreamResponseID(eventType string, evt *wsUpstreamEvent, resp *w
 	return ""
 }
 
+// peekWSUpstreamTypeFast inspects the leading top-level "type" field of an
+// upstream Responses WS JSON event in O(1) without scanning the full frame
+// body. It returns decided=false whenever the payload does not start with a
+// plain ASCII "type" string so callers fall back to protocol.PeekTopLevelStringFold.
+func peekWSUpstreamTypeFast(payload []byte) (matchedType string, matched bool, decided bool) {
+	n := len(payload)
+	i := 0
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i >= n || payload[i] != '{' {
+		return "", false, false
+	}
+	i++
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i+6 > n || payload[i] != '"' || payload[i+1] != 't' || payload[i+2] != 'y' || payload[i+3] != 'p' || payload[i+4] != 'e' || payload[i+5] != '"' {
+		return "", false, false
+	}
+	i += 6
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i >= n || payload[i] != ':' {
+		return "", false, false
+	}
+	i++
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i >= n || payload[i] != '"' {
+		return "", false, false
+	}
+	i++
+	valStart := i
+	for i < n {
+		c := payload[i]
+		if c == '"' {
+			break
+		}
+		if c == '\\' || c < 0x20 || c >= 0x80 {
+			return "", false, false
+		}
+		i++
+	}
+	if i >= n || payload[i] != '"' {
+		return "", false, false
+	}
+	valEnd := i
+	i++
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i >= n || (payload[i] != ',' && payload[i] != '}') {
+		return "", false, false
+	}
+	// Trim ASCII whitespace inside the quoted type value.
+	for valStart < valEnd && (payload[valStart] == ' ' || payload[valStart] == '\t' || payload[valStart] == '\r' || payload[valStart] == '\n') {
+		valStart++
+	}
+	for valEnd > valStart && (payload[valEnd-1] == ' ' || payload[valEnd-1] == '\t' || payload[valEnd-1] == '\r' || payload[valEnd-1] == '\n') {
+		valEnd--
+	}
+	val := payload[valStart:valEnd]
+	for _, target := range wsObservedUpstreamTypes {
+		if len(val) != len(target) {
+			continue
+		}
+		eq := true
+		for j := 0; j < len(val); j++ {
+			a, b := val[j], target[j]
+			if a == b {
+				continue
+			}
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if a != b {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			return target, true, true
+		}
+	}
+	return "", false, true
+}
+
 func (s *Server) observeWSUpstreamFrame(ctx context.Context, state *forwardState, wsState *wsSessionState, msgType websocket.MessageType, payload []byte) {
 	if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 		return
 	}
-	matchedType, ok := protocol.PeekTopLevelStringFold(payload, "type", wsObservedUpstreamTypes[:]...)
+	matchedType, ok, decided := peekWSUpstreamTypeFast(payload)
+	if !decided {
+		matchedType, ok = protocol.PeekTopLevelStringFold(payload, "type", wsObservedUpstreamTypes[:]...)
+	}
 	if !ok {
 		return
 	}
